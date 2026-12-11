@@ -1,0 +1,74 @@
+"""Portable release qualification: run outside the checkout, through installed console scripts."""
+import asyncio
+from importlib.metadata import version
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def cli(command, db, *args):
+    proc = subprocess.run([command, "--db", str(db), *args], cwd=db.parent,
+                          capture_output=True, encoding="utf-8", timeout=30,
+                          env={**os.environ, "PYTHONUTF8": "1"})
+    if proc.returncode:
+        raise RuntimeError(f"CLI {args[0]} failed: {proc.stderr}")
+    return proc.stdout
+
+
+async def smoke(cli_path, mcp_path, db):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    cli(cli_path, db, "demo")
+    cli(cli_path, db, "verify", "demo-review")
+    cli(cli_path, db, "create", "install-check", "两个 Agent 的安装验收", "--key", "create")
+    p = StdioServerParameters(command=mcp_path, args=["--db", str(db), "--write"], cwd=db.parent,
+                              env={"PYTHONUTF8": "1"})
+    async with stdio_client(p) as (r, w):
+        async with ClientSession(r, w) as client:
+            await client.initialize()
+            tools = {t.name for t in (await client.list_tools()).tools}
+            assert {"task_handoff", "task_claim", "task_transition"} <= tools
+            async def invoke(tool, args):
+                res = await client.call_tool(tool, args)
+                assert not res.isError, res
+                return res.structuredContent["data"]
+            lease = await invoke("task_claim", {"task_id":"install-check","owner":"reviewer",
+                                                "ttl":60, "key":"claim"})
+            await invoke("task_transition", {"task_id":"install-check", "state":"intake",
+                                             "expected":1, "actor":"reviewer",
+                                             "fence":lease["fence"],"key":"move"})
+            receipt = await invoke("task_handoff", {"task_id":"install-check","limit":1})
+    human = json.loads(cli(cli_path, db, "handoff", "install-check", "--limit", "1", "--format", "json"))
+    assert receipt == human
+    assert human["integrity"]["event_count"] == 2 and human["task"]["state"] == "intake"
+
+    # Exercise actual platform filesystem primitives, including Windows and
+    # macOS no-clobber publication and opening a new recovered ledger.
+    frozen, recovered = db.with_name("证据.backup"), db.with_name("恢复.sqlite")
+    snap = json.loads(cli(cli_path, db, "backup", str(frozen)))
+    inspected = json.loads(cli(cli_path, frozen, "inspect-backup"))
+    assert inspected["event_count"] == snap["event_count"] == 9
+    operation = ("recover-task", "install-check", "--target", str(recovered), "--new-task-id",
+                 "fresh-install-check", "--mode", "fresh-task", "--key", "recover-install-check")
+    result = json.loads(cli(cli_path, frozen, *operation))
+    assert result["lease"]["state"] == "unmanaged" and result["source"]["sha256"] == snap["sha256"]
+    assert json.loads(cli(cli_path, frozen, *operation)) == result
+    assert json.loads(cli(cli_path, recovered, "verify", "fresh-install-check"))["ok"]
+
+if __name__ == "__main__":
+    from xuanzhi import __version__
+    assert version("xuanzhi-core") == __version__
+    commands = tuple(shutil.which(name) for name in ("xuanzhi", "xuanzhi-mcp"))
+    assert all(commands), "wheel console entry point not installed"
+    with tempfile.TemporaryDirectory() as temp:
+        previous = os.getcwd()
+        try:
+            os.chdir(temp)
+            asyncio.run(asyncio.wait_for(smoke(*commands, Path(temp) / "玄织 smoke.sqlite"), timeout=75))
+        finally:
+            os.chdir(previous)  # Windows cannot remove the process's current directory.
+    print(f"verified installed wheel + CLI + native MCP stdio on {sys.platform}/{sys.version.split()[0]}")
