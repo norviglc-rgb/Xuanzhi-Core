@@ -30,4 +30,4 @@ python -m xuanzhi --db review.sqlite handoff R17 --limit 2 --format json
 
 如果 B 读完后其他协作者已经推进，必须在下一次真正写入时带上刚看到的 `expected=6`；发现冲突即重读，而不是把旧判断套到新版本上。这个报表不会自动替人选择或执行下一步。
 
-交接格式目前是 `schema_version=1`，包含 task、integrity、recent_events、omitted_events、next。默认展示最近 8 条，可设置 1 至 50；完整核验需要读取全部历史，因此成本随该任务的事件数增长，输出窗口不会跳过早期损坏。仅需轻量查询当前状态时用 `get` 或 `next`。
+交接格式目前是 `schema_version=1`，包含 task、integrity、recent_events、omitted_events、next。已加入限时认领管理的任务还会附同一快照下的 `lease`（持有者、代数与认领状态）；能走某条状态边不代表手里持有写权限。默认展示最近 8 条，可设置 1 至 50；完整核验需要读取全部历史，因此成本随该任务的事件数增长，输出窗口不会跳过早期损坏。仅需轻量查询当前状态时用 `get` 或 `next`。

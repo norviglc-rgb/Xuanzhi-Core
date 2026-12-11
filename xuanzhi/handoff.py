@@ -26,6 +26,13 @@ def render_markdown(packet):
     lines = ["# 玄织 · 任务交接", "", f"**{_literal(task['title'])}**", "",
              f"任务：{_literal(task['task_id'])}　状态：{_state(task['state'])}　版本：{task['revision']}",
              "", "## 接下来可以做什么", ""]
+    lease = packet.get("lease")
+    if lease:
+        labels = {"active":"正在持有", "expired":"已到期", "released":"已释放"}
+        lines.extend([
+            f"认领：{labels.get(lease['state'], _literal(lease['state']))}；持有者：{_literal(lease['owner'])}；代数：{lease['fence']}。",
+            "已认领管理的任务，只有当前有效持有者可以用匹配代数提交新的状态写入。", "",
+        ])
     for option in packet["next"]:
         requires = option["requires"]
         value = requires.get("review_state") or requires.get("approval_state")

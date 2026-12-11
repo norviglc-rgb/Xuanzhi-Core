@@ -31,6 +31,20 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+def _lease_ttl(value: str) -> int:
+    parsed = _positive_int(value)
+    if parsed > 86400:
+        raise argparse.ArgumentTypeError("lease TTL must be between 1 and 86400 seconds")
+    return parsed
+
+
+def _fence(value: str) -> int:
+    parsed = _positive_int(value)
+    if parsed > 2**63 - 1:
+        raise argparse.ArgumentTypeError("lease fence exceeds the signed 64-bit range")
+    return parsed
+
+
 def _handoff_limit(value: str) -> int:
     parsed = _positive_int(value)
     if parsed > 50:
@@ -90,6 +104,7 @@ def _parser() -> JsonArgumentParser:
     transition.add_argument("--expected", type=_positive_int, required=True, help="current task revision")
     transition.add_argument("--key", type=_nonblank, required=True, help="stable command idempotency key")
     transition.add_argument("--actor", type=_nonblank, default="local")
+    transition.add_argument("--fence", type=_fence, help="current lease generation, if the task is leased")
     transition.add_argument("--evidence", type=_evidence, metavar="JSON", help="evidence object for gated transitions")
 
     for name, description in (
@@ -97,9 +112,25 @@ def _parser() -> JsonArgumentParser:
         ("events", "show append-only task history"),
         ("verify", "verify history integrity and reconstruct the current state"),
         ("next", "show allowed next states and required decision evidence"),
+        ("lease", "read the current task lease and fencing generation"),
     ):
         command = commands.add_parser(name, help=description)
         command.add_argument("task_id", type=_nonblank)
+
+    for name, description in (
+        ("claim", "claim a task for one owner for a limited time"),
+        ("renew", "extend the current owner's lease"),
+        ("release", "release the current owner's lease"),
+    ):
+        command = commands.add_parser(name, help=description)
+        command.add_argument("task_id", type=_nonblank)
+        command.add_argument("owner", type=_nonblank)
+        command.add_argument("--key", type=_nonblank, required=True,
+                             help="stable idempotency key; historical retries do not reacquire a lease")
+        if name in {"claim", "renew"}:
+            command.add_argument("--ttl", required=True, type=_lease_ttl, help="lease duration in seconds (1–86400)")
+        if name in {"renew", "release"}:
+            command.add_argument("--fence", required=True, type=_fence, help="current lease generation")
 
     handoff = commands.add_parser("handoff", help="produce a verified single-snapshot task handoff")
     handoff.add_argument("task_id", type=_nonblank)
@@ -164,15 +195,23 @@ def _execute(args: argparse.Namespace) -> Any:
     # the database path during inspection or transition must not create a database.
     if not creates_database and not args.db.is_file():
         raise InputError(f"database does not exist: {args.db}")
-    readonly = args.command in {"get", "events", "list", "verify", "brief", "next", "handoff"}
+    readonly = args.command in {"get", "events", "list", "verify", "brief", "next", "handoff", "lease"}
     with Store(args.db, readonly=readonly) as store:
         if args.command == "create":
             return store.create(args.task_id, args.title, key=args.key)
         if args.command == "transition":
             return store.transition(
                 args.task_id, args.state, expected=args.expected,
-                key=args.key, actor=args.actor, evidence=args.evidence,
+                key=args.key, actor=args.actor, evidence=args.evidence, fence=args.fence,
             )
+        if args.command == "lease":
+            return store.lease(args.task_id)
+        if args.command == "claim":
+            return store.claim(args.task_id, args.owner, ttl=args.ttl, key=args.key)
+        if args.command == "renew":
+            return store.renew(args.task_id, args.owner, fence=args.fence, ttl=args.ttl, key=args.key)
+        if args.command == "release":
+            return store.release(args.task_id, args.owner, fence=args.fence, key=args.key)
         if args.command == "get":
             return store.get(args.task_id)
         if args.command == "events":

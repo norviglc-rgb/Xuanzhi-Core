@@ -114,12 +114,13 @@ class McpServerTests(unittest.TestCase):
                     result = await session.list_tools()
                     names = {tool.name for tool in result.tools}
                     self.assertEqual(names, {"task_list", "task_get", "task_events", "task_verify",
-                                                 "task_next", "task_brief", "task_handoff", "task_create", "task_transition"})
+                                                 "task_next", "task_brief", "task_handoff", "task_lease", "task_create", "task_transition",
+                                                 "task_claim", "task_renew", "task_release"})
                     for tool in result.tools:
                         self.assertIsNotNone(tool.outputSchema)
                         self.assertFalse(tool.annotations.openWorldHint)
                         self.assertTrue(tool.annotations.idempotentHint)
-                        self.assertEqual(tool.annotations.readOnlyHint, not (tool.name in {"task_create", "task_transition"}))
+                        self.assertEqual(tool.annotations.readOnlyHint, not (tool.name in {"task_create", "task_transition", "task_claim", "task_renew", "task_release"}))
                         self.assertFalse(tool.inputSchema["additionalProperties"])
                         self.assertNotIn("path", tool.inputSchema["properties"])
                         self.assertNotIn("sql", tool.inputSchema["properties"])
@@ -140,6 +141,7 @@ class McpServerTests(unittest.TestCase):
                     self.assertIn("review_passed", json.dumps(next_result["choices"]))
                     handoff = await success(session, "task_handoff", {"task_id": "验收", "limit": 2})
                     self.assertEqual(handoff["schema_version"], 1)
+                    self.assertNotIn("lease", handoff)
                     self.assertEqual(handoff["task"]["state"], "waiting_review")
                     self.assertEqual(handoff["task"]["revision"], handoff["integrity"]["revision"])
                     self.assertTrue(handoff["integrity"]["ok"])
@@ -195,7 +197,7 @@ class McpServerTests(unittest.TestCase):
                 async with ClientSession(reader, writer) as session:
                     await session.initialize()
                     listing = await session.list_tools()
-                    self.assertEqual(len(listing.tools), 7)
+                    self.assertEqual(len(listing.tools), 8)
                     self.assertTrue(all(tool.annotations.readOnlyHint for tool in listing.tools))
                     self.assertEqual((await success(session, "task_get", {"task_id": "验收"}))["state"], "completed")
                     self.assertEqual((await success(session, "task_verify", {"task_id": "验收"}))["event_count"], 7)
@@ -235,6 +237,107 @@ class McpServerTests(unittest.TestCase):
                     failure = await error(session, "task_handoff", {"task_id": "验收"}, "domain")
                     self.assertNotIn("data", failure.structuredContent)
             self.assertEqual(self.db.read_bytes(), damaged)
+
+        self._run_async(scenario)
+
+    def test_mcp_lease_tools_replay_fencing_and_scope(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        from mcp.shared.exceptions import McpError
+
+        def params(*flags):
+            return StdioServerParameters(command=sys.executable, args=self.command(*flags)[1:], cwd=ROOT)
+
+        async def checked(session, name, args, error=None):
+            result = await session.call_tool(name, args)
+            self.assertEqual(result.isError, error is not None, result)
+            self.assertEqual(json.loads(result.content[0].text), result.structuredContent)
+            self.assertEqual(result.structuredContent["ok"], error is None)
+            if error is not None:
+                self.assertEqual(result.structuredContent["error"]["type"], error)
+                return
+            return result.structuredContent["data"]
+
+        async def scenario():
+            first_claim = {"task_id": "race", "owner": "a", "ttl": 60, "key": "lease:a"}
+            async with stdio_client(params("--write")) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    await checked(session, "task_create", {"task_id": "race", "title": "lease task", "key": "lease:create"})
+                    unmanaged = await checked(session, "task_lease", {"task_id": "race"})
+                    self.assertEqual(unmanaged["state"], "unmanaged")
+                    self.assertIsNone(unmanaged["fence"])
+                    for invalid in (True, 1.0, 0, 86401):
+                        await checked(session, "task_claim", {**first_claim, "ttl": invalid}, "input")
+                    claimed = await checked(session, "task_claim", first_claim)
+                    self.assertEqual(claimed["owner"], "a")
+                    self.assertEqual(claimed["state"], "active")
+                    self.assertEqual(await checked(session, "task_claim", first_claim), claimed)
+                    packet = await checked(session, "task_handoff", {"task_id": "race"})
+                    self.assertEqual(packet["lease"], claimed)
+                    self.assertEqual(packet["lease"]["state"], "active")
+                    self.assertEqual(packet["lease"]["owner"], "a")
+                    self.assertEqual(packet["lease"]["fence"], claimed["fence"])
+                    await checked(session, "task_claim", {**first_claim, "owner": "b", "key": "lease:b-rejected"}, "domain")
+                    for invalid in (True, 1.0, 0, 2**63):
+                        await checked(session, "task_renew", {
+                            "task_id": "race", "owner": "a", "fence": invalid,
+                            "ttl": 60, "key": "lease:bad-renew",
+                        }, "input")
+                    renew = {"task_id": "race", "owner": "a", "fence": claimed["fence"],
+                             "ttl": 120, "key": "lease:a-renew"}
+                    renewed = await checked(session, "task_renew", renew)
+                    self.assertGreaterEqual(renewed["expires_at_ms"], claimed["expires_at_ms"])
+                    self.assertEqual(renewed["fence"], claimed["fence"])
+                    transition = {"task_id": "race", "state": "intake", "expected": 1,
+                                  "actor": "a", "key": "lease:transition"}
+                    await checked(session, "task_transition", transition, "domain")
+                    await checked(session, "task_transition", {**transition, "actor": "b", "fence": claimed["fence"]}, "domain")
+                    transition["fence"] = claimed["fence"]
+                    entered = await checked(session, "task_transition", transition)
+                    self.assertEqual(entered["revision"], 2)
+                    release = {"task_id": "race", "owner": "a", "fence": claimed["fence"], "key": "lease:a-release"}
+                    released = await checked(session, "task_release", release)
+                    self.assertEqual(released["state"], "released")
+                    second_claim = {**first_claim, "owner": "b", "key": "lease:b"}
+                    second = await checked(session, "task_claim", second_claim)
+                    self.assertGreater(second["fence"], claimed["fence"])
+
+                    # A separate, succeeding generation is not modified by
+                    # historical success receipts from the original generation.
+                    self.assertEqual(await checked(session, "task_claim", first_claim), claimed)
+                    self.assertEqual(await checked(session, "task_renew", renew), renewed)
+                    self.assertEqual(await checked(session, "task_release", release), released)
+                    self.assertEqual(await checked(session, "task_transition", transition), entered)
+                    self.assertEqual(await checked(session, "task_lease", {"task_id": "race"}), second)
+                    plan = {"task_id": "race", "state": "planning", "expected": 2,
+                            "actor": "b", "key": "lease:plan"}
+                    await checked(session, "task_transition", plan, "domain")
+                    await checked(session, "task_transition", {**plan, "fence": claimed["fence"]}, "domain")
+                    await checked(session, "task_transition", {**plan, "actor": "a", "fence": second["fence"]}, "domain")
+                    planned = await checked(session, "task_transition", {**plan, "fence": second["fence"]})
+                    self.assertEqual(planned["state"], "planning")
+                    self.assertTrue((await checked(session, "task_verify", {"task_id": "race"}))["ok"])
+
+            before = self.db.read_bytes()
+            async with stdio_client(params()) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    readonly_names = {tool.name for tool in (await session.list_tools()).tools}
+                    self.assertIn("task_lease", readonly_names)
+                    self.assertFalse({"task_claim", "task_renew", "task_release", "task_transition"} & readonly_names)
+                    self.assertEqual(await checked(session, "task_lease", {"task_id": "race"}), second)
+                    packet = await checked(session, "task_handoff", {"task_id": "race"})
+                    self.assertEqual(packet["lease"], second)
+                    for name, arguments in (
+                        ("task_claim", {**first_claim, "key": "forbidden"}),
+                        ("task_renew", {**renew, "key": "forbidden"}),
+                        ("task_release", {**release, "key": "forbidden"}),
+                    ):
+                        with self.assertRaises(McpError) as denied:
+                            await session.call_tool(name, arguments)
+                        self.assertEqual(denied.exception.error.code, -32602)
+            self.assertEqual(self.db.read_bytes(), before)
 
         self._run_async(scenario)
 
@@ -280,7 +383,7 @@ class McpServerTests(unittest.TestCase):
                 await send({"jsonrpc": "2.0", "id": 18, "method": "tools/list"})
                 tools = await receive()
                 self.assertEqual(tools["id"], 18)
-                self.assertEqual(len(tools["result"]["tools"]), 7)
+                self.assertEqual(len(tools["result"]["tools"]), 8)
                 await send({"jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": {
                     "name": "task_get", "arguments": {"task_id": "raw"},
                 }})
