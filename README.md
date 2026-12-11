@@ -34,6 +34,10 @@ python -m xuanzhi --db work.sqlite brief --format json
 | 跟随仓库状态图判断合法迁移；评审与审批出边检查证据结构 | 不替你判断外部评审报告是否属实，不认证调用者身份 |
 | 历史散列链与回放校验、只读查询、中文 Markdown/JSON 简报 | 不是签名日志，不防可改写全部数据库的管理员；不跨机器分布式部署 |
 
+## 让 Agent 直接接手
+
+可选的本地 [MCP 接入](docs/mcp.md)让支持 stdio 的 Agent 直接查询、交接与推进任务。安装 `python -m pip install ".[mcp]"`，将已安装的 `xuanzhi-mcp` 配成客户端的命令，参数为 `--db` 和账本的绝对路径。默认有 6 个查询工具；加 `--write` 后多出创建、状态迁移两个工具。普通 CLI 仍然无需安装任何第三方运行时。
+
 ## 项目导航
 
 - [接口、异常与恢复](docs/runtime.md)：给调用方的具体约定。

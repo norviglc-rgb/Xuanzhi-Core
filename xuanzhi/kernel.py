@@ -154,6 +154,22 @@ def _now() -> str:
 
 _APPLICATION_ID = 0x585A4331  # XZC1 / Xuanzhi Core
 _SCHEMA_VERSION = 1
+
+_MAX_PAGE_OFFSET = (1 << 63) - 1  # SQLite signed 64-bit LIMIT/OFFSET bindings
+_MAX_PAGE_LIMIT = 500
+
+
+def _page_bounds(offset: int, limit: int) -> None:
+    if type(offset) is not int or not 0 <= offset <= _MAX_PAGE_OFFSET:
+        raise DomainError(f"offset must be an integer between 0 and {_MAX_PAGE_OFFSET}")
+    if type(limit) is not int or not 1 <= limit <= _MAX_PAGE_LIMIT:
+        raise DomainError(f"limit must be an integer between 1 and {_MAX_PAGE_LIMIT}")
+
+
+def _page_result(items: list[dict[str, Any]], total: int, offset: int) -> dict[str, Any]:
+    end = offset + len(items)
+    return {"items": items, "total": total, "next_offset": end if end < total else None}
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
   task_id TEXT PRIMARY KEY,
@@ -478,6 +494,18 @@ class Store:
         with self._transaction(write=False) as db:
             return [self._public(row) for row in db.execute("SELECT * FROM tasks ORDER BY task_id")]
 
+    def list_tasks_page(self, offset: int = 0, limit: int = 100) -> dict[str, Any]:
+        """Return a bounded task page; total and items share one DB snapshot.
+
+        Sorting matches list_tasks(). Other calls may observe later writes.
+        """
+        _page_bounds(offset, limit)
+        with self._transaction(write=False) as db:
+            total = db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+            items = [self._public(row) for row in db.execute(
+                "SELECT * FROM tasks ORDER BY task_id LIMIT ? OFFSET ?", (limit, offset))]
+            return _page_result(items, total, offset)
+
     @staticmethod
     def _rows(db: sqlite3.Connection, task_id: str) -> list[sqlite3.Row]:
         return db.execute("SELECT * FROM events WHERE task_id=? ORDER BY revision", (task_id,)).fetchall()
@@ -487,6 +515,18 @@ class Store:
             task_id = _text(task_id, "task_id")
             self._task(db, task_id)
             return [dict(_event_body(row), hash=row["hash"]) for row in self._rows(db, task_id)]
+
+    def events_page(self, task_id: str, offset: int = 0, limit: int = 100) -> dict[str, Any]:
+        """Return a bounded revision-ordered event page without reading all events."""
+        _page_bounds(offset, limit)
+        task_id = _text(task_id, "task_id")
+        with self._transaction(write=False) as db:
+            self._task(db, task_id)
+            total = db.execute("SELECT COUNT(*) FROM events WHERE task_id=?", (task_id,)).fetchone()[0]
+            items = [dict(_event_body(row), hash=row["hash"]) for row in db.execute(
+                "SELECT * FROM events WHERE task_id=? ORDER BY revision LIMIT ? OFFSET ?",
+                (task_id, limit, offset))]
+            return _page_result(items, total, offset)
 
     def verify(self, task_id: str) -> dict[str, Any]:
         """Replay a consistent database snapshot; fail on ledger/projection mismatch.

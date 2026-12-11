@@ -311,6 +311,94 @@ class StoreTest(unittest.TestCase):
         with self.assertRaises(DomainError):
             choices("unknown")
 
+    def test_pagination_order_bounds_empty_and_chinese(self):
+        self.assertEqual(self.store.list_tasks_page(), {"items": [], "total": 0, "next_offset": None})
+        titles = ["任务-乙", "任务-甲", "T-2", "T-1"]
+        for i, title in enumerate(titles):
+            self.store.create(title, f"中文标题{i}", key=f"create-{i}")
+        all_tasks = self.store.list_tasks()
+        self.assertEqual([task["task_id"] for task in all_tasks], sorted(titles))
+        self.assertEqual(self.store.list_tasks_page(limit=2), {"items": all_tasks[:2], "total": 4, "next_offset": 2})
+        self.assertEqual(self.store.list_tasks_page(offset=2,limit=2), {"items": all_tasks[2:], "total": 4, "next_offset": None})
+        for offset in (4, 10, 2**63 - 1):
+            self.assertEqual(self.store.list_tasks_page(offset=offset), {"items": [], "total": 4, "next_offset": None})
+        task = "任务-甲"
+        self.store.transition(task, "intake", expected=1, key="intake-zh", evidence={"备注": "已接收", "嵌套": [1, True, {"内容": "中文"}]})
+        self.store.transition(task, "planning", expected=2, key="plan-zh")
+        expected_events = self.store.events(task)
+        self.assertEqual(self.store.events_page(task,limit=2), {"items": expected_events[:2], "total": 3, "next_offset": 2})
+        self.assertEqual(self.store.events_page(task,offset=2), {"items": expected_events[2:], "total": 3, "next_offset": None})
+        self.assertEqual(self.store.events_page(task,offset=3), {"items": [], "total": 3, "next_offset": None})
+        self.assertEqual(self.store.events_page(task,offset=2**63 - 1), {"items": [], "total": 3, "next_offset": None})
+        for offset, limit in [(True, 2),(1,False),(-1,1),(2**63,1),(1,0),(1,501),(1.0,1),(1,"2")]:
+            for read in (self.store.list_tasks_page, lambda **kwargs: self.store.events_page(task, **kwargs)):
+                with self.subTest(offset=offset,limit=limit):
+                    with self.assertRaises(DomainError):
+                        read(offset=offset,limit=limit)
+        with self.assertRaises(DomainError):
+            self.store.events_page("不存在")
+        with self.assertRaises(DomainError):
+            self.store.events_page("")
+
+    def test_pages_read_only_selected_rows_and_validate_json(self):
+        self.to_running()
+        with sqlite3.connect(self.path) as direct:
+            direct.execute("UPDATE events SET body='invalid JSON' WHERE task_id='T-1' AND revision=5")
+        with Store(self.path, readonly=True) as other:
+            first = other.events_page("T-1",limit=2)
+            self.assertEqual(len(first["items"]), 2)
+            self.assertEqual(first["total"], 5)
+            with self.assertRaises(DomainError):
+                other.events_page("T-1",offset=4)
+
+    def test_pages_count_and_select_share_snapshot_during_concurrent_write(self):
+        self.store._db.execute("PRAGMA journal_mode=WAL")
+        self.create()
+        with Store(self.path) as writer, Store(self.path, readonly=True) as reader:
+            executed = []
+            errors = []
+
+            def insert_task_during_select(sql):
+                # SQLite announces the page SELECT after the earlier COUNT has
+                # established the reader snapshot. WAL lets the other connection
+                # commit before the page SELECT starts reading rows.
+                if "FROM tasks ORDER BY task_id LIMIT" in sql and not executed:
+                    executed.append("task")
+                    try:
+                        writer.create("T-0", "并发任务", key="new-task")
+                    except Exception as exc:
+                        errors.append(exc)
+
+            reader._db.set_trace_callback(insert_task_during_select)
+            try:
+                page = reader.list_tasks_page()
+            finally:
+                reader._db.set_trace_callback(None)
+            self.assertEqual(executed, ["task"])
+            self.assertEqual(errors, [])
+            self.assertEqual(page["total"], 1)
+            self.assertEqual([item["task_id"] for item in page["items"]], ["T-1"])
+            self.assertEqual(reader.list_tasks_page()["total"], 2)
+
+            def insert_event_during_select(sql):
+                if "FROM events WHERE task_id=" in sql and "ORDER BY revision LIMIT" in sql and executed == ["task"]:
+                    executed.append("event")
+                    try:
+                        writer.transition("T-1", "intake", expected=1, key="new-event")
+                    except Exception as exc:
+                        errors.append(exc)
+
+            reader._db.set_trace_callback(insert_event_during_select)
+            try:
+                page = reader.events_page("T-1")
+            finally:
+                reader._db.set_trace_callback(None)
+            self.assertEqual(executed, ["task","event"])
+            self.assertEqual(errors, [])
+            self.assertEqual(page["total"], 1)
+            self.assertEqual([item["revision"] for item in page["items"]], [1])
+            self.assertEqual(reader.events_page("T-1")["total"], 2)
+
     def test_unknown_task(self):
         for method in (self.store.get, self.store.events, self.store.verify):
             with self.assertRaises(DomainError):
