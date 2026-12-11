@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -63,6 +64,12 @@ class CliTests(unittest.TestCase):
         self.error("handoff", "missing", "--limit", "0", code=2)
         self.error("handoff", "missing", "--limit", "51", code=2)
         self.error("handoff", "missing", "--limit", "1.0", code=2)
+        self.error("lease", "missing", code=2)
+        self.error("claim", "id", "owner", "--ttl", "0", "--key", "bad", code=2)
+        self.error("claim", "id", "owner", "--ttl", "86401", "--key", "bad", code=2)
+        self.error("claim", "id", "owner", "--ttl", "30", "--key", "missing-db", code=2)
+        self.error("renew", "id", "owner", "--ttl", "30", "--fence", str(2**63), "--key", "bad", code=2)
+        self.error("release", "id", "owner", "--fence", "0", "--key", "bad", code=2)
         self.error("transition", "nonexistent", "intake", "--expected", "1", "--key", "missing-db", code=2)
         self.assertFalse(self.db.exists())
 
@@ -155,6 +162,103 @@ class CliTests(unittest.TestCase):
         self.error("handoff", "damaged")
         self.error("handoff", "damaged", "--format", "json")
         self.assertEqual(self.db.read_bytes(), original)
+
+    def test_independent_cli_processes_compete_and_fencing_survives_historical_retries(self):
+        task = "lease-race"
+        self.read("create", task, "One task, two owners", "--key", "race:create")
+        unmanaged = self.read("lease", task)
+        self.assertEqual(unmanaged, {"task_id": task, "state": "unmanaged", "owner": None,
+                                     "fence": None, "expires_at_ms": None})
+        arguments = [sys.executable, "-m", "xuanzhi", "--db", str(self.db), "claim", task]
+        processes = [
+            subprocess.Popen(arguments + [owner, "--ttl", "60", "--key", f"race:claim:{owner}"],
+                             cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, encoding="utf-8")
+            for owner in ("first", "second")
+        ]
+        self.addCleanup(lambda: [process.kill() for process in processes if process.poll() is None])
+        outcomes = [(process, *process.communicate(timeout=20)) for process in processes]
+        self.assertEqual(sorted(process.returncode for process, _, _ in outcomes), [0, 3])
+        winner = next(json.loads(stdout) for process, stdout, _ in outcomes if process.returncode == 0)
+        loser = "second" if winner["owner"] == "first" else "first"
+        owner = winner["owner"]
+        fence = str(winner["fence"])
+        self.assertEqual(winner["state"], "active")
+        self.assertEqual(self.read("lease", task), winner)
+
+        # Exact replay is historical receipt, not an extension; a fresh claim from
+        # the same active owner and any other owner both conflict.
+        self.assertEqual(self.read("claim", task, owner, "--ttl", "60", "--key", f"race:claim:{owner}"), winner)
+        self.error("claim", task, owner, "--ttl", "60", "--key", "race:fresh-same-owner")
+        self.error("claim", task, loser, "--ttl", "60", "--key", "race:fresh-other-owner")
+        renewed = self.read("renew", task, owner, "--fence", fence, "--ttl", "120", "--key", "race:renew")
+        self.assertEqual(renewed["fence"], winner["fence"])
+        self.assertGreaterEqual(renewed["expires_at_ms"], winner["expires_at_ms"])
+        self.assertEqual(self.read("renew", task, owner, "--fence", fence, "--ttl", "120", "--key", "race:renew"), renewed)
+
+        command = ("transition", task, "intake", "--expected", "1")
+        self.error(*command, "--actor", owner, "--key", "race:missing-fence")
+        self.error(*command, "--actor", loser, "--fence", fence, "--key", "race:wrong-owner")
+        first_transition = self.read(*command, "--actor", owner, "--fence", fence, "--key", "race:intake")
+        self.assertEqual(first_transition["revision"], 2)
+
+        released = self.read("release", task, owner, "--fence", fence, "--key", "race:release")
+        self.assertEqual(released["state"], "released")
+        self.error("transition", task, "planning", "--expected", "2", "--actor", owner,
+                   "--fence", fence, "--key", "race:released-transition")
+        second = self.read("claim", task, loser, "--ttl", "60", "--key", "race:takeover")
+        self.assertGreater(second["fence"], winner["fence"])
+        self.assertEqual(second["state"], "active")
+
+        # Retries of successful previous commands must never resurrect or release
+        # the old generation, even if the receipt itself says "active".
+        self.assertEqual(self.read("claim", task, owner, "--ttl", "60", "--key", f"race:claim:{owner}"), winner)
+        self.assertEqual(self.read("renew", task, owner, "--fence", fence, "--ttl", "120", "--key", "race:renew"), renewed)
+        self.assertEqual(self.read("release", task, owner, "--fence", fence, "--key", "race:release"), released)
+        self.assertEqual(self.read(*command, "--actor", owner, "--fence", fence, "--key", "race:intake"), first_transition)
+        self.assertEqual(self.read("lease", task), second)
+
+        planning = ("transition", task, "planning", "--expected", "2")
+        self.error(*planning, "--actor", loser, "--key", "race:missing-new-fence")
+        self.error(*planning, "--actor", loser, "--fence", fence, "--key", "race:stale-fence")
+        self.error(*planning, "--actor", owner, "--fence", str(second["fence"]), "--key", "race:wrong-new-owner")
+        current = self.read(*planning, "--actor", loser, "--fence", str(second["fence"]), "--key", "race:planning")
+        self.assertEqual(current["revision"], 3)
+        self.assertTrue(self.read("verify", task)["ok"])
+
+    def test_dead_cli_owner_lease_expires_and_other_owner_can_take_over(self):
+        task = "dead-owner"
+        self.read("create", task, "Worker disappears", "--key", "dead:create")
+        # The short-lived owner process exits abnormally after recording its
+        # lease via the actual CLI entry, without ever releasing it.
+        crashed = subprocess.run([
+            sys.executable, "-c",
+            "import os,sys; from xuanzhi.cli import main; result=main(sys.argv[1:]); sys.stdout.flush(); "
+            "os._exit(17 if result == 0 else result)",
+            "--db", str(self.db), "claim", task, "dead", "--ttl", "1", "--key", "dead:claim",
+        ], cwd=ROOT, text=True, encoding="utf-8", capture_output=True, timeout=20)
+        self.assertEqual(crashed.returncode, 17, crashed.stderr)
+        original = json.loads(crashed.stdout)
+        self.assertEqual(original["state"], "active")
+        deadline = time.monotonic() + 8
+        while True:
+            state = self.read("lease", task)
+            if state["state"] == "expired":
+                break
+            self.assertLess(time.monotonic(), deadline, state)
+            time.sleep(0.1)
+        self.error("transition", task, "intake", "--expected", "1", "--actor", "dead", "--fence",
+                   str(original["fence"]), "--key", "dead:too-late")
+        self.error("renew", task, "dead", "--fence", str(original["fence"]), "--ttl", "60", "--key", "dead:renew")
+        self.assertEqual(self.read("claim", task, "dead", "--ttl", "1", "--key", "dead:claim"), original)
+        self.assertEqual(self.read("lease", task)["state"], "expired")
+        recovered = self.read("claim", task, "recovered", "--ttl", "60", "--key", "dead:recovered")
+        self.assertGreater(recovered["fence"], original["fence"])
+        self.assertEqual(recovered["owner"], "recovered")
+        result = self.read("transition", task, "intake", "--expected", "1", "--actor", "recovered",
+                           "--fence", str(recovered["fence"]), "--key", "dead:intake")
+        self.assertEqual(result["state"], "intake")
+        self.assertTrue(self.read("verify", task)["ok"])
 
     def test_gated_review_rejected_then_accepted(self):
         self.read("create", "task", "Review me", "--key", "create-1")

@@ -44,11 +44,16 @@ python -m xuanzhi --db work.sqlite brief --format json
 
 ## 让 Agent 直接接手
 
-可选的本地 [MCP 接入](docs/mcp.md)让支持 stdio 的 Agent 直接查询、交接与推进任务。安装 `python -m pip install ".[mcp]"`，将已安装的 `xuanzhi-mcp` 配成客户端的命令，参数为 `--db` 和账本的绝对路径。默认有 7 个查询工具；加 `--write` 后多出创建、状态迁移两个工具。普通 CLI 仍然无需安装任何第三方运行时。
+可选的本地 [MCP 接入](docs/mcp.md)让支持 stdio 的 Agent 直接查询、交接与推进任务。安装 `python -m pip install ".[mcp]"`，将已安装的 `xuanzhi-mcp` 配成客户端的命令，参数为 `--db` 和账本的绝对路径。默认只开放查询、核验、交接及认领状态工具；加 `--write` 后才开放创建、状态推进与认领操作。普通 CLI 仍然无需安装任何第三方运行时。
+
+## 同一项工作只让一个协作者推进
+
+用 [限时认领](docs/leases.md) 解决“大家都看到任务，同时开工”和“上一位掉线，谁来接手”。领取者取得递增代数；掉线后可在到期时接管。旧代数、新的违规写入会被拒绝；对外服务的去重仍由执行器处理。原有不使用认领的任务不受影响。
 
 ## 项目导航
 
 - [接口、异常与恢复](docs/runtime.md)：给调用方的具体约定。
+- [重现一次性能实验](benchmarks/)：比较常规状态读取、分页与全链核验的实际工作量。
 - [为什么先实现账本](docs/decisions/0001-local-governance-ledger.md) · [原始愿景](docs/design/original-vision.md)
 - [正式状态图](policies/state_transitions.yaml) · [旧版工作流提案](workflows/)（提案不等于已连接的服务）
 - 运行自动测试：`python -m unittest discover -s tests -v`。测试使用临时数据库，不触碰自己的账本。

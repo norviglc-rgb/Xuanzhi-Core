@@ -32,13 +32,17 @@ Windows 的命令通常是虚拟环境中的 `Scripts/xuanzhi-mcp.exe`。进程�
 |---|---|---|
 | task_list | offset、limit（可选，单页至多 500） | 一页任务、总数、下一页位置 |
 | task_handoff | task_id、可选 limit（1..50） | 一致快照中的已核验交接包，包括完整性锚点、有限尾部和合法后继 |
+| task_lease | task_id | 当前认领状态、持有者、代数、到期时间 |
 | task_get | task_id | 当前状态、修订号、时间 |
 | task_next | task_id | 每个合法后继状态和证据要求 |
 | task_events | task_id、可选分页 | 事件及其上下游散列 |
 | task_verify | task_id | 回放与当前快照是否一致 |
 | task_brief | 无 | 按需处理、待审核、等待、推进、收尾分组 |
 | task_create | task_id、title、key | 初始任务快照，仅写模式 |
-| task_transition | task_id、state、expected、key，可选 actor、evidence | 成功写入时的快照，仅写模式 |
+| task_transition | task_id、state、expected、key，可选 actor、evidence、fence | 成功写入时的快照，仅写模式 |
+| task_claim | task_id、owner、ttl、key | 取得限时认领，仅写模式 |
+| task_renew | task_id、owner、fence、ttl、key | 续期并保留当前代数，仅写模式 |
+| task_release | task_id、owner、fence、key | 释放当前认领，仅写模式 |
 
 **默认是真只读。** 缺失账本不会被创建；未知数据库不会被接管；写入工具不在列表内，直接调用也无效。如果这个客户端本来就应当写入，在它的启动参数末尾添加 `--write`。只能操作启动时指定的数据库，不能通过工具参数另选文件、执行 shell 或传入 SQL。这个开关不是多用户身份验证，谁能启动或修改本地进程仍由操作系统决定。
 

@@ -26,6 +26,8 @@ from .kernel import DomainError, Store, choices
 
 _STR: dict[str, Any] = {"type": "string", "minLength": 1}
 _POS: dict[str, Any] = {"type": "integer", "minimum": 1}
+_TTL = {"type": "integer", "minimum": 1, "maximum": 86400}
+_FENCE = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1}
 _PAGE = {
     "offset": {"type": "integer", "minimum": 0, "maximum": 2**53 - 1, "default": 0},
     "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100},
@@ -75,6 +77,24 @@ _LIST_PAGE = _input({
     "next_offset": {"type": ["integer", "null"], "minimum": 0},
 }, ("items", "total", "next_offset"))
 
+_LEASE = {
+    **_input({
+        "task_id": _STR,
+        "state": {"enum": ["unmanaged", "active", "expired", "released"]},
+        "owner": {"type": ["string", "null"], "minLength": 1},
+        "fence": {**_FENCE, "type": ["integer", "null"]},
+        "expires_at_ms": {"type": ["integer", "null"], "minimum": 0},
+    }, ("task_id", "state", "owner", "fence", "expires_at_ms")),
+    "if": {"properties": {"state": {"const": "unmanaged"}}},
+    "then": {"properties": {
+        "owner": {"type": "null"}, "fence": {"type": "null"}, "expires_at_ms": {"type": "null"},
+    }},
+    "else": {"properties": {
+        "owner": _STR, "fence": _FENCE, "expires_at_ms": {"type": "integer", "minimum": 0},
+    }},
+}
+
+
 _HANDOFF = _input({
     "schema_version": {"type": "integer", "const": 1},
     "task": _TASK,
@@ -86,6 +106,7 @@ _HANDOFF = _input({
     }, ("ok", "revision", "event_count", "head_hash")),
     "recent_events": {"type": "array", "items": {"type": "object"}, "maxItems": 50},
     "omitted_events": {"type": "integer", "minimum": 0},
+    "lease": _LEASE,
     "next": {"type": "array", "items": _input({
         "state": _STR, "requires": {"type": "object"},
     }, ("state", "requires"))},
@@ -113,10 +134,13 @@ def _tool_specs(write: bool) -> list[dict]:
          }, ("task_id", "state", "revision", "choices")), False),
         ("task_handoff", "Read a verified single-snapshot task handoff: current goal, revision, recent events, "
          "verified ledger integrity and legal next-state evidence requirements. The hash proves consistency "
-         "within this ledger, not that any external decision or artifact is authentic. Suggested transitions "
+         "within this ledger, not that any external decision or artifact is authentic. Managed tasks also include the current lease. Suggested transitions "
          "are options only, never executed. Limit defaults to 8 and is bounded to 50.",
          _input({"task_id": _STR, "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 8}},
                 ("task_id",)), _HANDOFF, False),
+        ("task_lease", "Inspect the current lease, owner, fence generation and expiry (Unix epoch milliseconds). "
+         "A historical command receipt does not prove the lease is still active.",
+         _input({"task_id": _STR}, ("task_id",)), _LEASE, False),
         ("task_brief", "Summarize the existing ledger's progress and attention groups without a model or network.",
          _input({}), {"type": "object"}, False),
     ]
@@ -125,12 +149,26 @@ def _tool_specs(write: bool) -> list[dict]:
             ("task_create", "Create one task at revision 1. Reuse the same key for an identical retry.",
              _input({"task_id": _STR, "title": _STR, "key": _STR}, ("task_id", "title", "key")),
              _TASK, True),
+            ("task_claim", "Acquire a vacant, expired or released task lease, with a fresh command key. "
+             "Returns a historical receipt on retry, never reactivates the old lease. Check task_lease "
+             "for present authority; the lease controls ledger transitions only, not external actions.",
+             _input({"task_id": _STR, "owner": _STR, "ttl": _TTL, "key": _STR},
+                    ("task_id", "owner", "ttl", "key")), _LEASE, True),
+            ("task_renew", "Renew the current active lease with matching owner and fence. TTL is seconds. "
+             "A retry returns the original receipt; check task_lease for current authority.",
+             _input({"task_id": _STR, "owner": _STR, "fence": _FENCE, "ttl": _TTL, "key": _STR},
+                    ("task_id", "owner", "fence", "ttl", "key")), _LEASE, True),
+            ("task_release", "Release the current active lease with matching owner and fence. "
+             "A retry returns its original receipt and does not release a later generation.",
+             _input({"task_id": _STR, "owner": _STR, "fence": _FENCE, "key": _STR},
+                    ("task_id", "owner", "fence", "key")), _LEASE, True),
             ("task_transition", "Append a governance transition with an expected revision and stable command key. "
-             "Use task_next for the legal states and decision evidence. An evidence_ref is a reference to a "
+             "For leased tasks, actor must equal the active owner and fence must match the current generation. "
+             "Consult task_lease for present authority and task_next for allowed states and evidence. An evidence_ref is a reference to a "
              "decision, not proof of its origin or authority. Do not include credentials.",
              _input({
                  "task_id": _STR, "state": _STR, "expected": _POS, "key": _STR,
-                 "actor": {**_STR, "default": "mcp"},
+                 "actor": {**_STR, "default": "mcp"}, "fence": _FENCE,
                  "evidence": {"type": "object", "description": "Non-secret decision metadata only."},
              }, ("task_id", "state", "expected", "key")), _TASK, True),
         ])
@@ -140,7 +178,7 @@ def _tool_specs(write: bool) -> list[dict]:
             "outputSchema": _output(output),
             "annotations": {
                 "readOnlyHint": not mutating,
-                "destructiveHint": name == "task_transition",
+                "destructiveHint": name in {"task_transition", "task_release"},
                 "idempotentHint": True, "openWorldHint": False,
             },
         }
@@ -171,12 +209,20 @@ def _execute(store: Store, name: str, a: dict) -> Any:
         }
     if name == "task_brief":
         return build_brief(store)
+    if name == "task_lease":
+        return store.lease(a["task_id"])
+    if name == "task_claim":
+        return store.claim(a["task_id"], a["owner"], ttl=a["ttl"], key=a["key"])
+    if name == "task_renew":
+        return store.renew(a["task_id"], a["owner"], fence=a["fence"], ttl=a["ttl"], key=a["key"])
+    if name == "task_release":
+        return store.release(a["task_id"], a["owner"], fence=a["fence"], key=a["key"])
     if name == "task_create":
         return store.create(a["task_id"], a["title"], key=a["key"])
     if name == "task_transition":
         return store.transition(
             a["task_id"], a["state"], expected=a["expected"], key=a["key"],
-            actor=a.get("actor", "mcp"), evidence=a.get("evidence"),
+            actor=a.get("actor", "mcp"), evidence=a.get("evidence"), fence=a.get("fence"),
         )
     raise AssertionError("dispatch has no matching tool")
 
@@ -230,11 +276,17 @@ def _build_server(store: Store, *, write: bool):
             return failed("input", f"Tool arguments violate {invalid.validator} at arguments{'.' + path if path else ''}; see tools/list.")
         # The JSON Schema integer type accepts integral floats. The ledger requires
         # exact JSON-decoded integers for SQLite count/offset/revision parameters.
-        exact_integer_fields = ("offset", "limit") if name in {"task_list", "task_events"} else (
-            ("expected",) if name == "task_transition" else ("limit",) if name == "task_handoff" else ()
-        )
+        exact_integer_fields = {
+            "task_list": ("offset", "limit"),
+            "task_events": ("offset", "limit"),
+            "task_handoff": ("limit",),
+            "task_transition": ("expected", "fence"),
+            "task_claim": ("ttl",),
+            "task_renew": ("ttl", "fence"),
+            "task_release": ("fence",),
+        }.get(name, ())
         if any(field in arguments and type(arguments[field]) is not int for field in exact_integer_fields):
-            return failed("input", "Pagination and revision fields must be integer JSON values.")
+            return failed("input", "Pagination, revision and lease fields must be integer JSON values.")
         try:
             # SQLite access is a bounded synchronous operation. Running it in a worker
             # thread keeps the protocol loop responsive to cancellation and pings.
@@ -273,7 +325,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         import mcp  # noqa: F401 — optional dependency gate before opening/creating storage
         import jsonschema  # noqa: F401
     except ImportError:
-        print("MCP support requires the optional dependency: pip install 'xuanzhi-core[mcp]'", file=sys.stderr)
+        print("MCP support requires optional dependencies. From the trusted repository root run: python -m pip install '.[mcp]'", file=sys.stderr)
         return 2
     try:
         if str(args.db) == ":memory:":

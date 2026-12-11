@@ -19,6 +19,15 @@ class HandoffViewTests(unittest.TestCase):
         for unsafe in ("\n# <", "<img>", "![a](x)", "\u202e"):
             self.assertNotIn(unsafe, text)
 
+    def test_managed_packet_exposes_fence_without_turning_identity_into_markup(self):
+        packet = self.packet()
+        packet["lease"] = dict(state="active", owner="<img>", fence=7)
+        text = render_markdown(packet)
+        self.assertIn("正在持有", text)
+        self.assertIn("代数：7", text)
+        self.assertNotIn("<img>", text)
+        self.assertNotIn("认领：", render_markdown(self.packet()))
+
     def test_terminal_packet_offers_no_rerun(self):
         packet = self.packet()
         packet["next"] = []

@@ -469,8 +469,9 @@ class StoreTest(unittest.TestCase):
                 reader._db.set_trace_callback(None)
             self.assertEqual(errors, [])
             self.assertEqual(len(writes), 1)
-            # One task projection SELECT and one streaming event+receipt SELECT.
-            self.assertEqual(sum(sql.startswith("SELECT") for sql in sqls), 2)
+            # One task projection SELECT, one streaming event+receipt SELECT,
+            # and two bounded lease projection/history checks in schema v2.
+            self.assertEqual(sum(sql.startswith("SELECT") for sql in sqls), 4)
             self.assertEqual(packet["task"]["revision"], 1)
             self.assertEqual(packet["integrity"]["revision"], 1)
             self.assertEqual(packet["integrity"]["event_count"], 1)
