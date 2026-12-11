@@ -156,6 +156,8 @@ def _now() -> str:
 
 
 _APPLICATION_ID = 0x585A4331  # XZC1 / Xuanzhi Core
+_RECOVERY_APPLICATION_ID = 0x585A5243  # XZRC / fresh recovered ledger
+_BACKUP_APPLICATION_ID = 0x585A424B  # XZBK / sealed historical backup
 _SCHEMA_VERSION = 2
 
 _MAX_PAGE_OFFSET = (1 << 63) - 1  # SQLite signed 64-bit LIMIT/OFFSET bindings
@@ -366,8 +368,13 @@ class Store:
             raise
 
     def _schema_identity(self) -> tuple[int, int]:
-        return (self._db.execute("PRAGMA application_id").fetchone()[0],
-                self._db.execute("PRAGMA user_version").fetchone()[0])
+        identity = self._db.execute("PRAGMA application_id").fetchone()[0]
+        # A fresh-identity operational recovery ledger is a normal writable
+        # ledger, but its distinct persisted marker permits exact recovery
+        # receipt retries without treating arbitrary live databases as targets.
+        if identity == _RECOVERY_APPLICATION_ID:
+            identity = _APPLICATION_ID
+        return identity, self._db.execute("PRAGMA user_version").fetchone()[0]
 
     @staticmethod
     def _create_schema(db: sqlite3.Connection, schema: str) -> None:
@@ -426,6 +433,18 @@ class Store:
             fk = {("tasks", "task_id", "task_id", "NO ACTION", "NO ACTION", "NONE")}
             foreign.update(task_leases=fk, lease_receipts=fk)
         tables = {row[0] for row in self._db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        marker = self._db.execute("PRAGMA application_id").fetchone()[0]
+        has_origin = marker == _RECOVERY_APPLICATION_ID or (marker == _BACKUP_APPLICATION_ID and "recovery_origin" in tables)
+        if has_origin:
+            if version != _SCHEMA_VERSION:
+                raise DomainError("unsupported recovery ledger format")
+            required["recovery_origin"] = ("marker", "request_hash", "task_id", "command_key")
+            primary["recovery_origin"] = ("marker",)
+            foreign["recovery_origin"] = {
+                ("tasks", "task_id", "task_id", "NO ACTION", "NO ACTION", "NONE"),
+                ("events", "command_key", "command_key", "NO ACTION", "NO ACTION", "NONE"),
+            }
+
         if {name for name in tables if not name.startswith("sqlite_")} != set(required):
             raise DomainError("not a valid task ledger")
         for table, expected in required.items():
@@ -459,6 +478,13 @@ class Store:
             if (len(fks) != len(foreign[table]) or any(row[1] != 0 for row in fks)
                     or {tuple(row)[2:] for row in fks} != foreign[table]):
                 raise DomainError(f"invalid foreign key constraints: {table}")
+        if has_origin:
+            origins = self._db.execute("SELECT * FROM recovery_origin").fetchall()
+            if len(origins) != 1 or origins[0]["marker"] != "origin":
+                raise DomainError("invalid recovery origin marker")
+            for name in ("request_hash", "task_id", "command_key"):
+                _text(origins[0][name], name)
+
 
     def __enter__(self) -> Store:
         return self

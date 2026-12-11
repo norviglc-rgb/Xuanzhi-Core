@@ -4,6 +4,8 @@
 
 玄织是一个给人和 Agent 共用的本地任务账本。执行器可以退出、换人、重复投递；进度不藏在聊天记录里。每次成功写入都留下版本、命令回执和可核对的事件。查看哪些任务被卡住不需要模型、网络或云账号。
 
+需要直接安装？见[发行包下载、校验及 Windows / macOS / Linux 安装说明](docs/installation.md)。备份与事故后接手见[恢复手册](docs/recovery.md)。
+
 ## 一分钟跑通
 
 需要 Python 3.10+，无第三方运行时依赖。下载或克隆此仓库，在仓库根目录运行：
@@ -52,6 +54,7 @@ python -m xuanzhi --db work.sqlite brief --format json
 
 ## 项目导航
 
+- [发布记录](docs/changes.md)：按版本查看实际进入主分支的能力。
 - [接口、异常与恢复](docs/runtime.md)：给调用方的具体约定。
 - [重现一次性能实验](benchmarks/)：比较常规状态读取、分页与全链核验的实际工作量。
 - [为什么先实现账本](docs/decisions/0001-local-governance-ledger.md) · [原始愿景](docs/design/original-vision.md)

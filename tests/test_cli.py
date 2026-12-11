@@ -1,6 +1,7 @@
 """CLI acceptance tests using independent interpreter processes and real SQLite files."""
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -20,10 +21,10 @@ class CliTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.db = Path(self.directory.name) / "治理 records.sqlite3"
 
-    def run_cli(self, *args, code=0, db=True):
+    def run_cli(self, *args, code=0, db=True, database=None):
         command = [sys.executable, "-m", "xuanzhi"]
         if db:
-            command.extend(["--db", str(self.db)])
+            command.extend(["--db", str(self.db if database is None else database)])
         result = subprocess.run(
             command + list(args), cwd=ROOT, capture_output=True, text=True,
             encoding="utf-8", timeout=20,
@@ -31,13 +32,13 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result.returncode, code, (result.stdout, result.stderr))
         return result
 
-    def read(self, *args):
-        result = self.run_cli(*args)
+    def read(self, *args, database=None):
+        result = self.run_cli(*args, database=database)
         self.assertEqual(result.stderr, "")
         return json.loads(result.stdout)
 
-    def error(self, *args, code=3):
-        result = self.run_cli(*args, code=code)
+    def error(self, *args, code=3, database=None):
+        result = self.run_cli(*args, code=code, database=database)
         self.assertEqual(result.stdout, "")
         error = json.loads(result.stderr)["error"]
         self.assertEqual(error["type"], "input" if code == 2 else "domain")
@@ -65,6 +66,14 @@ class CliTests(unittest.TestCase):
         self.error("handoff", "missing", "--limit", "51", code=2)
         self.error("handoff", "missing", "--limit", "1.0", code=2)
         self.error("lease", "missing", code=2)
+        missing_target = self.db.with_name("must-not-exist.db")
+        self.error("backup", str(missing_target), code=2)
+        self.error("inspect-backup", code=2)
+        self.error("recover-task", "old", "--target", str(missing_target),
+                   "--new-task-id", "new", "--key", "recover", code=2)
+        self.error("recover-task", "old", "--target", str(missing_target),
+                   "--new-task-id", "new", "--key", "recover", "--mode", "unsafe", code=2)
+        self.assertFalse(missing_target.exists())
         self.error("claim", "id", "owner", "--ttl", "0", "--key", "bad", code=2)
         self.error("claim", "id", "owner", "--ttl", "86401", "--key", "bad", code=2)
         self.error("claim", "id", "owner", "--ttl", "30", "--key", "missing-db", code=2)
@@ -259,6 +268,104 @@ class CliTests(unittest.TestCase):
                            "--fence", str(recovered["fence"]), "--key", "dead:intake")
         self.assertEqual(result["state"], "intake")
         self.assertTrue(self.read("verify", task)["ok"])
+
+    def test_backup_and_fresh_recovery_do_not_reuse_leases_or_overwrite(self):
+        task = "original"
+        backup = self.db.with_name("snapshot 中.db")
+        target = self.db.with_name("recovered 中.db")
+        self.read("create", task, "恢复演练", "--key", "original:create")
+        claim = self.read("claim", task, "owner-a", "--ttl", "60", "--key", "original:claim")
+        self.read("transition", task, "intake", "--expected", "1", "--actor", "owner-a",
+                  "--fence", str(claim["fence"]), "--key", "original:intake")
+        old_packet = self.read("handoff", task, "--format", "json")
+        original_bytes = self.db.read_bytes()
+        receipt = self.read("backup", str(backup))
+        self.assertEqual(self.db.read_bytes(), original_bytes)
+        frozen_bytes = backup.read_bytes()
+        self.assertEqual(receipt["sha256"], hashlib.sha256(frozen_bytes).hexdigest())
+        self.assertEqual(receipt["task_count"], 1)
+        self.assertEqual(receipt["event_count"], 2)
+        self.assertEqual(receipt["managed_count"], 1)
+
+        inspected = self.read("inspect-backup", database=backup)
+        self.assertEqual(inspected["task_count"], 1)
+        self.assertEqual(inspected["event_count"], 2)
+        self.assertEqual(inspected["managed_count"], 1)
+        self.assertEqual(inspected["tasks"][0]["head_hash"], old_packet["integrity"]["head_hash"])
+        self.assertEqual(inspected["tasks"][0]["revision"], old_packet["task"]["revision"])
+
+        # A frozen backup must not overwrite an existing destination, even if
+        # it is the original or an unrelated existing file.
+        existing = self.db.with_name("keep.txt")
+        existing.write_text("keep this", encoding="utf-8")
+        self.error("backup", str(existing))
+        self.error("backup", str(self.db))
+        self.error("backup", str(backup))
+        self.assertEqual(existing.read_text(encoding="utf-8"), "keep this")
+        self.assertEqual(self.db.read_bytes(), original_bytes)
+        self.assertEqual(backup.read_bytes(), frozen_bytes)
+        self.error("get", task, database=backup)
+        self.error("create", "should-not-exist", "Do not execute a frozen backup",
+                   "--key", "backup:write", database=backup)
+        self.error("transition", task, "planning", "--expected", "2", "--actor", "owner-a",
+                   "--fence", str(claim["fence"]), "--key", "backup:old-fence", database=backup)
+        self.assertEqual(backup.read_bytes(), frozen_bytes)
+
+        # The original goes beyond the backup generation. A recovery task
+        # cannot inherit this earlier owner/lease or infer what occurred later.
+        self.read("release", task, "owner-a", "--fence", str(claim["fence"]), "--key", "original:release")
+        current = self.read("claim", task, "owner-b", "--ttl", "60", "--key", "original:claim-b")
+        self.assertGreater(current["fence"], claim["fence"])
+        self.read("transition", task, "planning", "--expected", "2", "--actor", "owner-b",
+                  "--fence", str(current["fence"]), "--key", "original:planning")
+        live_after_backup = self.db.read_bytes()
+        recovery = ("recover-task", task, "--target", str(target), "--new-task-id", "recovery-unique",
+                    "--key", "recovery:1", "--mode", "fresh-task")
+        result = self.read(*recovery, database=backup)
+        self.assertEqual(result["task"]["task_id"], "recovery-unique")
+        self.assertEqual(result["task"]["state"], "intake")
+        self.assertEqual(result["task"]["revision"], 2)
+        self.assertEqual(result["source"]["head_hash"], old_packet["integrity"]["head_hash"])
+        self.assertEqual(result["source"]["sha256"], receipt["sha256"])
+        self.assertEqual(result["source"]["revision"], 2)
+        self.assertEqual(result["lease"]["state"], "unmanaged")
+        self.assertIsNone(result["lease"]["fence"])
+        self.assertEqual(self.read("lease", "recovery-unique", database=target), result["lease"])
+        self.error("get", task, database=target)
+        self.error("transition", "recovery-unique", "planning", "--expected", "2",
+                   "--actor", "owner-a", "--fence", str(claim["fence"]), "--key", "old-fence",
+                   database=target)
+        self.assertTrue(self.read("verify", "recovery-unique", database=target)["ok"])
+        recovered_bytes = target.read_bytes()
+        self.assertEqual(self.read(*recovery, database=backup), result)
+        self.assertEqual(target.read_bytes(), recovered_bytes)
+        self.error("recover-task", task, "--target", str(backup), "--new-task-id", "not-allowed",
+                   "--key", "same-file", "--mode", "fresh-task", database=backup)
+        self.error("recover-task", task, "--target", str(self.db), "--new-task-id", "cannot-be-live",
+                   "--key", "live-target", "--mode", "fresh-task", database=backup)
+        self.assertEqual(self.db.read_bytes(), live_after_backup)
+        self.assertEqual(backup.read_bytes(), frozen_bytes)
+
+    def test_backup_and_recovery_refuse_corruption_before_publishing_target(self):
+        self.read("create", "damaged-source", "original title", "--key", "corrupt:create")
+        frozen = self.db.with_name("valid-backup.db")
+        self.read("backup", str(frozen))
+        with sqlite3.connect(frozen) as connection:
+            connection.execute("UPDATE tasks SET title='corrupt snapshot' WHERE task_id='damaged-source'")
+        corrupted = frozen.read_bytes()
+        target = self.db.with_name("should-not-be-created.db")
+        self.error("inspect-backup", database=frozen)
+        self.error("recover-task", "damaged-source", "--target", str(target), "--new-task-id", "new",
+                   "--key", "bad-recovery", "--mode", "fresh-task", database=frozen)
+        self.assertFalse(target.exists())
+        self.assertEqual(frozen.read_bytes(), corrupted)
+
+        with sqlite3.connect(self.db) as connection:
+            connection.execute("UPDATE tasks SET title='corrupt live projection' WHERE task_id='damaged-source'")
+        damaged_source = self.db.read_bytes()
+        self.error("backup", str(target))
+        self.assertFalse(target.exists())
+        self.assertEqual(self.db.read_bytes(), damaged_source)
 
     def test_gated_review_rejected_then_accepted(self):
         self.read("create", "task", "Review me", "--key", "create-1")

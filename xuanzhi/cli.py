@@ -138,6 +138,21 @@ def _parser() -> JsonArgumentParser:
     handoff.add_argument("--limit", type=_handoff_limit, default=8,
                          help="number of recent events to include (1–50; default 8)")
 
+    backup = commands.add_parser("backup", help="create and verify a consistent SQLite snapshot at a new path")
+    backup.add_argument("destination", type=Path, metavar="NEW_FILE",
+                        help="new backup file; an existing file is never overwritten")
+    commands.add_parser("inspect-backup", help="verify every task and integrity anchor in the selected snapshot")
+    recover = commands.add_parser("recover-task", help="recover one task into a fresh identity in a separate ledger")
+    recover.add_argument("task_id", type=_nonblank, help="task ID in the verified source snapshot")
+    recover.add_argument("--target", type=Path, required=True, metavar="PATH",
+                         help="separate destination ledger; never select the live source")
+    recover.add_argument("--new-task-id", type=_nonblank, required=True,
+                         help="fresh identity; do not reuse an old task ID")
+    recover.add_argument("--key", type=_nonblank, required=True,
+                         help="stable recovery command key for exact replay")
+    recover.add_argument("--mode", choices=("fresh-task",), required=True,
+                         help="explicitly recover as new intake, never reactivate original leases or commands")
+
     commands.add_parser("list", help="list tasks and their current state")
     brief = commands.add_parser("brief", help="summarize task progress and actionable attention")
     brief.add_argument("--format", choices=("markdown", "json"), default="markdown")
@@ -195,6 +210,17 @@ def _execute(args: argparse.Namespace) -> Any:
     # the database path during inspection or transition must not create a database.
     if not creates_database and not args.db.is_file():
         raise InputError(f"database does not exist: {args.db}")
+    # Backup/recovery performs its own validated read-only source connection
+    # and atomic destination handling; do not initialize or migrate the source.
+    if args.command == "backup":
+        from .recovery import backup
+        return backup(args.db, args.destination)
+    if args.command == "inspect-backup":
+        from .recovery import inspect_backup
+        return inspect_backup(args.db)
+    if args.command == "recover-task":
+        from .recovery import recover_task
+        return recover_task(args.db, args.target, args.task_id, new_task_id=args.new_task_id, key=args.key)
     readonly = args.command in {"get", "events", "list", "verify", "brief", "next", "handoff", "lease"}
     with Store(args.db, readonly=readonly) as store:
         if args.command == "create":
