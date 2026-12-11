@@ -1,0 +1,265 @@
+"""Kernel contract, SQLite persistence, rollback and concurrency tests."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import re
+import sqlite3
+import threading
+import tempfile
+import unittest
+
+from xuanzhi.kernel import ALLOWED, DomainError, Store, choices
+
+
+class StoreTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "test.sqlite"
+        self.store = Store(self.path)
+        self.addCleanup(self.store.close)
+
+    def create(self):
+        return self.store.create("T-1", "示例任务", key="c")
+
+    def to_running(self):
+        snapshot = self.create()
+        for i, state in enumerate(("intake", "planning", "planned", "running"), 1):
+            snapshot = self.store.transition("T-1", state, expected=i, key=f"s-{i}")
+        return snapshot
+
+    def test_persist_replay_and_receipts(self):
+        original = self.create()
+        running = self.to_running()
+        self.assertEqual((running["revision"], running["state"]), (5, "running"))
+        later = self.store.transition("T-1", "waiting_review", expected=5, key="wait")
+        proof = {"evidence_ref": "review-record:Q1", "review_state": "review_passed"}
+        complete = self.store.transition("T-1", "completed", expected=6, key="verified", evidence=proof)
+        self.assertEqual(self.store.create("T-1", "示例任务", key="c"), original)
+        self.assertEqual(self.store.transition("T-1", "waiting_review", expected=5, key="wait"), later)
+        self.assertEqual(self.store.transition("T-1", "completed", expected=6, key="verified", evidence=dict(reversed(list(proof.items())))), complete)
+        with Store(self.path) as other:
+            self.assertEqual(other.get("T-1"), complete)
+            self.assertEqual(other.list_tasks(), [complete])
+            self.assertEqual(other.verify("T-1"), {"task_id": "T-1", "ok": True, "revision": 7, "event_count": 7})
+            events = other.events("T-1")
+            self.assertEqual([e["revision"] for e in events], list(range(1, 8)))
+            self.assertEqual(events[-1]["evidence"], proof)
+            self.assertEqual([e["prev_hash"] for e in events[1:]], [e["hash"] for e in events[:-1]])
+            self.assertIsNone(events[0]["prev_hash"])
+            json.dumps(events, ensure_ascii=False)
+
+    def test_allowed_map_matches_original_yaml(self):
+        # The kernel deliberately has no YAML dependency. Check the simple
+        # task_state subset in the checked-in baseline so drift is explicit.
+        policy = Path(__file__).resolve().parents[1] / "policies" / "state_transitions.yaml"
+        content = policy.read_text(encoding="utf-8").split("\ntask_state:\n", 1)[1].split("\nstep_state:\n", 1)[0]
+        mapping = {}
+        state = None
+        allowed = False
+        for line in content.splitlines():
+            if match := re.fullmatch(r"  (\w+):", line):
+                state = match.group(1)
+                mapping[state] = set()
+                allowed = False
+            elif re.fullmatch(r"    allowed_to:(?: \[\])?", line):
+                allowed = True
+            elif line.startswith("    guards:"):
+                allowed = False
+            elif allowed and (match := re.fullmatch(r"      - (\w+)", line)):
+                mapping[state].add(match.group(1))
+        self.assertEqual(ALLOWED, {k: frozenset(v) for k, v in mapping.items()})
+
+    def test_bad_inputs_no_side_effects(self):
+        self.create()
+        for args in (("", "title", "x"), ("x", " ", "x"), ("y", "title", ""), ("T-1", "already exists", "x"), ("x", "title", "c")):
+            with self.assertRaises(DomainError):
+                self.store.create(args[0], args[1], key=args[2])
+        for invalid in (True, False, -1, 0, 1.0, "1", 2):
+            with self.assertRaises(DomainError):
+                self.store.transition("T-1", "intake", expected=invalid, key="bad")
+        for evidence in ({"x": {1: 2}}, {"x": float("nan")}, {"x": (1, 2)}, {"x": object()}, [1], {"x": "\ud800"}):
+            with self.assertRaises(DomainError):
+                self.store.transition("T-1", "intake", expected=1, key="bad", evidence=evidence)
+        cycle = {}
+        cycle["x"] = cycle
+        with self.assertRaises(DomainError):
+            self.store.transition("T-1", "intake", expected=1, key="bad", evidence=cycle)
+        for state in ("running", "created", "nonsense"):
+            with self.assertRaises(DomainError):
+                self.store.transition("T-1", state, expected=1, key="bad")
+        self.assertEqual(self.store.get("T-1")["revision"], 1)
+        self.assertEqual(len(self.store.events("T-1")), 1)
+        self.assertEqual(len(self.store.list_tasks()), 1)
+        self.assertEqual(self.store.transition("T-1", "intake", expected=1, key="bad")["revision"], 2)
+
+    def test_global_key_conflict(self):
+        self.create()
+        self.store.transition("T-1", "intake", expected=1, key="same", evidence={"reference": "a"})
+        for kwargs in (
+            dict(expected=1, key="same", evidence={"reference": "b"}),
+            dict(expected=1, key="same", evidence={"reference": "a"}, actor="another"),
+            dict(expected=2, key="same", evidence={"reference": "a"}),
+        ):
+            with self.assertRaises(DomainError):
+                self.store.transition("T-1", "intake", **kwargs)
+        with self.assertRaises(DomainError):
+            self.store.create("T-2", "other task", key="same")
+
+    def test_review_and_approval_guards(self):
+        self.to_running()
+        self.store.transition("T-1", "waiting_approval", expected=5, key="approval")
+        for state, evidence in (("running", None), ("running", {"approval_state": "approval_granted"}),
+                                ("replanning", {"approval_state": "approval_granted", "evidence_ref": "x"}),
+                                ("escalating", {"approval_state": "approval_rejected", "evidence_ref": "x"})):
+            with self.assertRaises(DomainError):
+                self.store.transition("T-1", state, expected=6, key="gate", evidence=evidence)
+        self.store.transition("T-1", "running", expected=6, key="gate", evidence={"approval_state": "approval_granted", "evidence_ref": "approval:1"})
+        self.store.transition("T-1", "waiting_review", expected=7, key="review")
+        for state in ("completed", "replanning", "escalating", "running"):
+            with self.assertRaises(DomainError):
+                self.store.transition("T-1", state, expected=8, key="gate2")
+        self.store.transition("T-1", "replanning", expected=8, key="gate2", evidence={"review_state": "review_failed", "evidence_ref": "review:2"})
+        self.assertEqual(self.store.verify("T-1")["revision"], 9)
+
+    def test_terminal_states_allow_only_explicit_paths(self):
+        self.to_running()
+        self.store.transition("T-1", "completed", expected=5, key="complete")
+        with self.assertRaises(DomainError):
+            self.store.transition("T-1", "running", expected=6, key="bad")
+        self.store.transition("T-1", "archived", expected=6, key="archive")
+        for state in ALLOWED:
+            with self.assertRaises(DomainError):
+                self.store.transition("T-1", state, expected=7, key="never")
+        self.assertEqual(self.store.verify("T-1")["event_count"], 7)
+
+    def test_racing_distinct_commands_and_duplicate_command(self):
+        self.create()
+        self._race(expected=1, state="intake", keys=["race-A", "race-B"], successes=1)
+        results = self._race(expected=2, state="planning", keys=["race-same", "race-same"], successes=2)
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(self.store.get("T-1")["revision"], 3)
+        self.assertEqual(len(self.store.events("T-1")), 3)
+        self.assertEqual(self.store.verify("T-1")["revision"], 3)
+
+    def _race(self, *, expected, state, keys, successes):
+        barrier = threading.Barrier(len(keys))
+        def run(key):
+            with Store(self.path) as other:
+                barrier.wait(timeout=10)
+                try:
+                    return other.transition("T-1", state, expected=expected, key=key)
+                except DomainError:
+                    return None
+        with ThreadPoolExecutor(len(keys)) as executor:
+            result = list(executor.map(run, keys))
+        passed = [entry for entry in result if entry is not None]
+        self.assertEqual(len(passed), successes)
+        return passed
+
+    def test_atomic_rollback_of_event_insert_failure(self):
+        created = self.create()
+        with sqlite3.connect(self.path) as direct:
+            direct.execute("""CREATE TRIGGER reject_event BEFORE INSERT ON events
+                            BEGIN SELECT RAISE(ABORT, 'injected failure'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.transition("T-1", "intake", expected=1, key="retry")
+        self.assertEqual(self.store.get("T-1"), created)
+        self.assertEqual(len(self.store.events("T-1")), 1)
+        with sqlite3.connect(self.path) as direct:
+            direct.execute("DROP TRIGGER reject_event")
+            self.assertEqual(direct.execute("SELECT COUNT(*) FROM receipts").fetchone(), (1,))
+        self.assertEqual(self.store.transition("T-1", "intake", expected=1, key="retry")["revision"], 2)
+
+    def test_verify_detects_corrupt_projection_chain_and_receipt(self):
+        self.create()
+        self.store.transition("T-1", "intake", expected=1, key="s")
+        with sqlite3.connect(self.path) as direct:
+            direct.execute("UPDATE tasks SET state='archived' WHERE task_id='T-1'")
+        with self.assertRaises(DomainError):
+            self.store.verify("T-1")
+        with sqlite3.connect(self.path) as direct:
+            direct.execute("UPDATE tasks SET state='intake' WHERE task_id='T-1'")
+            original_body = direct.execute("SELECT body FROM events WHERE command_key='s'").fetchone()[0]
+            direct.execute("UPDATE events SET body='{}' WHERE command_key='s'")
+        with self.assertRaises(DomainError):
+            self.store.verify("T-1")
+        with sqlite3.connect(self.path) as direct:
+            direct.execute("UPDATE events SET body=? WHERE command_key='s'", (original_body,))
+            direct.execute("UPDATE receipts SET response='{}' WHERE command_key='s'")
+        with self.assertRaises(DomainError):
+            self.store.verify("T-1")
+
+    def test_readonly_store_never_creates_or_writes_schema(self):
+        before = self.create()
+        original = self.path.read_bytes()
+        with Store(self.path, readonly=True) as readonly:
+            self.assertEqual(readonly.get("T-1"), before)
+            self.assertEqual(readonly.verify("T-1")["event_count"], 1)
+            with self.assertRaises(DomainError):
+                readonly.transition("T-1", "intake", expected=1, key="x")
+        self.assertEqual(self.path.read_bytes(), original)
+        other = self.path.with_name("other?not-our-ledger.sqlite")
+        with sqlite3.connect(other) as direct:
+            direct.execute("CREATE TABLE sample (n INT)")
+        unrelated_bytes = other.read_bytes()
+        with self.assertRaises(DomainError):
+            Store(other, readonly=True)
+        self.assertEqual(other.read_bytes(), unrelated_bytes)
+        missing = self.path.with_name("absent.sqlite")
+        with self.assertRaises(DomainError):
+            Store(missing, readonly=True)
+        self.assertFalse(missing.exists())
+
+    def test_foreign_or_future_database_is_not_changed(self):
+        foreign = self.path.with_name("foreign.sqlite")
+        with sqlite3.connect(foreign) as direct:
+            direct.execute("CREATE TABLE external (n INT)")
+            direct.execute("INSERT INTO external VALUES (7)")
+        for readonly in (False, True):
+            before = foreign.read_bytes()
+            with self.assertRaises(DomainError):
+                Store(foreign, readonly=readonly)
+            self.assertEqual(foreign.read_bytes(), before)
+        with sqlite3.connect(self.path) as direct:
+            direct.execute("PRAGMA user_version = 42")
+        before = self.path.read_bytes()
+        for readonly in (False, True):
+            with self.assertRaises(DomainError):
+                Store(self.path, readonly=readonly)
+            self.assertEqual(self.path.read_bytes(), before)
+
+    def test_concurrent_initialization_and_uri_path(self):
+        path = self.path.with_name("path#with?delimiters.sqlite")
+        barrier = threading.Barrier(4)
+        def open_ledger(i):
+            barrier.wait(10)
+            with Store(path) as store:
+                return store.create(f"T-{i}", "init", key=f"k-{i}")
+        with ThreadPoolExecutor(4) as pool:
+            self.assertEqual(len(list(pool.map(open_ledger, range(4)))), 4)
+        with Store(path, readonly=True) as store:
+            self.assertEqual(len(store.list_tasks()), 4)
+            self.assertTrue(all(store.verify(f"T-{i}")["ok"] for i in range(4)))
+
+    def test_choice_list_exposes_gates_and_terminal_states(self):
+        self.assertEqual(choices("waiting_review"), [
+            {"state": "completed", "requires": {"review_state": "review_passed", "evidence_ref": "<nonempty>"}},
+            {"state": "escalating", "requires": {"review_state": "review_conflicted", "evidence_ref": "<nonempty>"}},
+            {"state": "replanning", "requires": {"review_state": "review_failed", "evidence_ref": "<nonempty>"}},
+            {"state": "running", "requires": {"review_state": "review_passed", "evidence_ref": "<nonempty>"}},
+        ])
+        self.assertEqual(choices("completed"), [{"state": "archived", "requires": {}}, {"state": "cooldown", "requires": {}}])
+        self.assertEqual(choices("archived"), [])
+        with self.assertRaises(DomainError):
+            choices("unknown")
+
+    def test_unknown_task(self):
+        for method in (self.store.get, self.store.events, self.store.verify):
+            with self.assertRaises(DomainError):
+                method("absent")
+        self.assertEqual(self.store.list_tasks(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

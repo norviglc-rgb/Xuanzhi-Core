@@ -1,215 +1,44 @@
-# 玄织 (Xuanzhi-Core)
+# 玄织 · Xuanzhi Core
 
-OpenClaw 主控系统 - 一个智能化的治理核心与协调平台
+**让下一位接手工作的 Agent 知道：事情做到哪一步，为什么，以及现在还能做什么。**
 
-## 概述
+玄织是一个给人和 Agent 共用的本地任务账本。执行器可以退出、换人、重复投递；进度不藏在聊天记录里。每次成功写入都留下版本、命令回执和可核对的事件。查看哪些任务被卡住不需要模型、网络或云账号。
 
-玄织是一个基于多层级架构的智能代理系统，作为 OpenClaw 的主控核心。它采用治理驱动的架构设计，提供统一的工作流调度、智能路由、持续治理和记忆管理功能。
+## 一分钟跑通
 
-## 系统定位
+需要 Python 3.10+，无第三方运行时依赖。下载或克隆此仓库，在仓库根目录运行：
 
-玄织首先是：
-- **治理中枢** - 统一控制与协调中心
-- **控制平面** - 任务路由与状态管理
-- **汇报中心** - 结果汇总与可追踪性
-
-玄织其次才是：
-- 秘书长风格的战略助手
-- 学者型架构顾问
-
-玄织不是：
-- 无条件执行器
-- 顶层全能执行面
-- 情绪安抚机
-
-## 核心架构
-
-### 技术栈组件
-
-| 组件 | 角色 |
-|------|------|
-| 玄织/OpenClaw | 主控 agent、治理中枢 |
-| Claude Code | 默认开发执行器 |
-| Higress | 模型入口网关/路由层 |
-| GitLab CE | 代码与项目边界系统 |
-| Coze Studio | AI 应用中枢 |
-| n8n | 自动化与编排系统 |
-| NocoBase | 后台与人工审核平面 |
-| QMD | 检索与记忆支撑 |
-| Docker | 部署底座 |
-
-### 分层结构
-
-```
-Layer 0: 根层常驻上下文层
-    └── 高频、稳定、短小的全局信息
-Layer 1: 治理规范层 (governance/)
-    └── 状态机、风险模型、术语、审批原则
-Layer 2: 契约层 (contracts/)
-    └── 结构化输入输出契约 (JSON Schema)
-Layer 3: 策略层 (policies/)
-    └── 机器可读配置 (YAML)
-Layer 4: 集成层 (integrations/)
-    └── 外部系统接入规范
-Layer 5: 执行资产层 (workflows/, skills/)
-    └── 工作流与场景流程
-Layer 6: 记忆与沉淀层 (memory/)
-    └── 时间切片记忆与阶段复盘
+```shell
+python -m xuanzhi --db demo.sqlite demo
+python -m xuanzhi --db demo.sqlite verify demo-review
+python -m xuanzhi --db demo.sqlite brief
 ```
 
-## 目录结构
+第一条演示如何走完评审：尝试无依据的通过会被拒绝，附上示例评审记录才写入完成状态。再跑一遍不会多记事件。第二条重新核验七个事件和当前快照。第三条用中文列出推进、等待、审核、阻塞和结束的任务。另外可在虚拟环境运行 `python -m pip install .`，同一个入口就叫 `xuanzhi`。构建需要 setuptools；从源码直接运行不需要安装步骤。
 
-```
-xuanzhi-core/
-├── 根层配置文件
-│   ├── IDENTITY.md       # 身份定义
-│   ├── SOUL.md           # 性格和行为准则
-│   ├── AGENTS.md         # 代理操作契约
-│   ├── USER.md           # 用户关系与交互边界
-│   ├── BOOT.md           # 启动指南
-│   ├── BOOTSTRAP.md      # 初始化阶段文档
-│   ├── TOOLS.md          # 工具路由偏好
-│   ├── HEARTBEAT.md      # 心跳检查
-│   └── MEMORY.md         # 长期记忆
-│
-├── governance/           # 治理规范
-│   ├── ROOT_FILE_POLICY.md         # 根文件写入政策
-│   ├── RULE_HARDENING_POLICY.md    # 规则硬化政策
-│   ├── GOVERNANCE_GLOSSARY.md      # 治理词汇表
-│   ├── FIELD_CANON.md              # 字段命名规范
-│   ├── STATE_MACHINE.md            # 状态机
-│   ├── RISK_MODEL.md               # 风险模型
-│   ├── TRACE_SPEC.md               # 追踪规范
-│   ├── DEV_TASK_MODEL.md           # 开发任务模型
-│   ├── MEMORY_WRITE_POLICY.md      # 记忆写入策略
-│   ├── APPROVAL_POLICY.md          # 审批政策
-│   ├── AGENT_REGISTRY_SPEC.md      # 代理注册规范
-│   ├── WORKFLOW_REGISTRY_SPEC.md   # 工作流注册规范
-│   ├── REPO_TEMPLATE_SPEC.md       # 仓库模板规范
-│   ├── CONTROLLER_API_SPEC.md      # 控制器 API 规范
-│   └── PROJECT_BOOTSTRAP_SPEC.md   # 项目启动规范
-│
-├── contracts/            # 机器可读契约
-│   ├── dev_task_packet.schema.json      # 开发任务包
-│   ├── dev_result_packet.schema.json    # 开发结果包 (待完善)
-│   ├── main-agent-step.schema.json      # 主代理步骤
-│   ├── trace_event.schema.json          # 追踪事件
-│   ├── agent_registry.schema.json       # 代理注册表
-│   └── workflow_registry.schema.json    # 工作流注册表
-│
-├── policies/             # 策略规则
-│   ├── state_transitions.yaml    # 状态转换规则
-│   ├── risk_policy.yaml          # 风险策略
-│   ├── approval_rules.yaml       # 审批规则
-│   └── memory_write_rules.yaml   # 记忆写入规则
-│
-├── integrations/         # 系统集成
-│   ├── CLAUDE_CODE_EXECUTION_SPEC.md   # Claude Code 执行规范
-│   ├── GITLAB_INTEGRATION.md           # GitLab 集成
-│   ├── HIGRESS_INTEGRATION.md          # Higress 集成
-│   ├── COZE_STUDIO_INTEGRATION.md      # Coze Studio 集成
-│   ├── N8N_INTEGRATION.md              # n8n 集成
-│   ├── NOCOBASE_INTEGRATION.md         # NocoBase 集成
-│   ├── COMFYUI_PIPELINE.md             # ComfyUI 管道
-│   ├── FASTGPT_INTEGRATION.md          # FastGPT 集成
-│   ├── PUBLISH_PIPELINE.md             # 发布管道
-│   └── VIDEO_PIPELINE.md               # 视频管道
-│
-├── workflows/            # 工作流资产
-│   ├── daily_brief/       # 日报
-│   ├── media_generation/  # 媒体生成
-│   ├── publish/           # 发布
-│   └── weekly_review/     # 周报
-│
-├── memory/               # 记忆存储
-│   └── YYYY-MM-DD.md      # 日常笔记
-│
-├── skills/               # 技能定义
-│   └── README.md
-│
-├── legacy/               # 历史遗留文件
-│
-└── Dev-Doc/              # 开发文档
-    └── 需求说明书.md      # 需求说明书
+## 交给另一位协作者
+
+```shell
+python -m xuanzhi --db work.sqlite create release-7 "验证离线安装包" --key release7-create
+python -m xuanzhi --db work.sqlite next release-7
+python -m xuanzhi --db work.sqlite transition release-7 intake --expected 1 --key release7-intake
+python -m xuanzhi --db work.sqlite events release-7
+python -m xuanzhi --db work.sqlite brief --format json
 ```
 
-## 核心功能
+`next` 给出当前版本、合法目标状态及所需证据。不用让 Agent 猜下一步。如果另一个进程先写入，旧版本请求被拒绝：重读再决定，而不是覆盖别人的工作。同一命令因掉线重投时则应使用**原来的幂等键和原来的参数**，会拿到原回执，不会重复推进。
 
-### 1. 智能路由
-根据任务类型自动选择合适的执行器：
-- **玄织**: 解释性、治理相关、总结报告类任务
-- **Claude Code**: 开发密集型、实现导向、长线开发任务
-- **工作流系统**: 重复性、媒体生成、自动化任务
+| 现在可用 | 有意不承诺的事 |
+|---|---|
+| SQLite 持久化、事务内事件与快照、并发版本检查、幂等回执 | 不代替 Temporal 等执行器，不自动运行 shell 或调模型 |
+| 跟随仓库状态图判断合法迁移；评审与审批出边检查证据结构 | 不替你判断外部评审报告是否属实，不认证调用者身份 |
+| 历史散列链与回放校验、只读查询、中文 Markdown/JSON 简报 | 不是签名日志，不防可改写全部数据库的管理员；不跨机器分布式部署 |
 
-### 2. 治理核心
-- 任务理解和清晰框架
-- 治理审查和风险控制
-- 执行策略的优化选择
-- 长期连贯性维护
+## 项目导航
 
-### 3. 风险管理
-系统采用五级风险分类 (R0-R4)：
-- **R0**: 只读、近零副作用
-- **R1**: 低风险可逆修改
-- **R2**: 有意义的变更
-- **R3**: 高风险、敏感、破坏性操作
-- **R4**: 紧急阻断级别
+- [接口、异常与恢复](docs/runtime.md)：给调用方的具体约定。
+- [为什么先实现账本](docs/decisions/0001-local-governance-ledger.md) · [原始愿景](docs/design/original-vision.md)
+- [正式状态图](policies/state_transitions.yaml) · [旧版工作流提案](workflows/)（提案不等于已连接的服务）
+- 运行自动测试：`python -m unittest discover -s tests -v`。测试使用临时数据库，不触碰自己的账本。
 
-### 4. 记忆系统
-- 多层级记忆结构
-- 持久化偏好和决策
-- 日常进度跟踪
-- 检索引导的响应
-
-## 快速开始
-
-### 启动流程
-1. 读取根层配置文件进行初始定位
-2. 确定任务类型和最佳执行器
-3. 应用治理规则进行任务路由
-4. 执行并监控任务进展
-5. 记录和总结任务结果
-
-### 执行器选择指南
-- **玄织**: 任务解读、治理审查、总结报告
-- **Claude Code**: 长期开发、仓库更改、实现密集工作
-- **工作流系统**: 重复性任务、媒体生成、集成密集任务
-
-## 设计原则
-
-### 薄主控原则
-顶层只做：治理、分类、分发、摘要、记忆、汇报
-
-### 薄根层原则
-根目录标准文件必须：短、高频、稳定、会话起始即值得加载
-
-### 默认下沉原则
-新增细则默认放入 `governance/`, `contracts/`, `policies/`, `integrations/`, `memory/`
-
-### prose 与执行分离
-Markdown 适合治理规范和说明性规则，但不应独立承担严格字段校验、状态迁移等执行职责
-
-## 阶段性交付状态
-
-| 阶段 | 交付内容 | 状态 |
-|------|---------|------|
-| 阶段0 | 总护栏文件 | 已完成 |
-| 阶段1 | 根目录标准文件 | 已完成 |
-| 阶段2 | 语义基准文档 | 已完成 |
-| 阶段3 | 执行契约 | 部分完成 (dev_result_packet 待完善) |
-| 阶段4 | 核心治理与首轮硬化 | 已完成 |
-
-## 已知问题
-
-1. `contracts/dev_result_packet.schema.json` 文件内容为空，需要补充
-2. 根目录存在额外的中文文档，应考虑下沉到 `governance/`
-3. 部分新增集成文档 (Higress, Coze Studio, n8n, NocoBase) 缺少具体实现细节
-4. `legacy/` 目录中的历史文件需要确认是否保留
-
-## 许可证
-
-本项目采用 [Apache License 2.0](LICENSE) 许可证。
-
----
-
-*玄织 - 让智能系统保持治理核心的清晰与理性*
+Apache-2.0。运行时仅使用 Python 标准库。

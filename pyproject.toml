@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xuanzhi-core"
+version = "0.1.0"
+description = "A local-first, verifiable governance ledger for people and agent teams."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+xuanzhi = "xuanzhi.cli:main"
+
+[project.urls]
+Repository = "https://github.com/norviglc-rgb/Xuanzhi-Core"
+Issues = "https://github.com/norviglc-rgb/Xuanzhi-Core/issues"
+
+[tool.setuptools.packages.find]
+include = ["xuanzhi*"]

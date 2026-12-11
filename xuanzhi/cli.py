@@ -1,0 +1,222 @@
+"""Offline command-line interface for Xuanzhi's durable governance kernel."""
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from .kernel import DomainError, Store
+
+
+class InputError(ValueError):
+    """Command input is malformed, before any storage side effect."""
+
+
+class JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise InputError(message)
+
+
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a positive integer") from None
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return parsed
+
+
+def _nonblank(value: str) -> str:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("expected nonempty text")
+    return value
+
+
+def _invalid_constant(value: str) -> None:
+    raise ValueError(f"non-finite numeric constant is not JSON: {value}")
+
+
+def _unique_object(items: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, item in items:
+        if key in result:
+            raise ValueError(f"duplicate JSON member: {key!r}")
+        result[key] = item
+    return result
+
+
+def _evidence(value: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(value, parse_constant=_invalid_constant, object_pairs_hook=_unique_object)
+    except (ValueError, TypeError) as exc:
+        raise argparse.ArgumentTypeError(f"invalid JSON evidence: {exc}") from None
+    if not isinstance(parsed, dict):
+        raise argparse.ArgumentTypeError("evidence must be a JSON object")
+    return parsed
+
+
+def _parser() -> JsonArgumentParser:
+    parser = JsonArgumentParser(
+        prog="xuanzhi",
+        description="Durable offline task governance. Each mutation requires a stable idempotency key.",
+        epilog="Example: python -m xuanzhi --db ./tasks.db demo",
+    )
+    parser.add_argument(
+        "--db", required=True, type=Path,
+        metavar="PATH", help="SQLite database file (created on first write)",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    create = commands.add_parser("create", help="create a task at revision 1")
+    create.add_argument("task_id", type=_nonblank)
+    create.add_argument("title", type=_nonblank)
+    create.add_argument("--key", type=_nonblank, required=True, help="stable command idempotency key")
+
+    transition = commands.add_parser("transition", help="record a state transition")
+    transition.add_argument("task_id", type=_nonblank)
+    transition.add_argument("state", type=_nonblank, help="new task state")
+    transition.add_argument("--expected", type=_positive_int, required=True, help="current task revision")
+    transition.add_argument("--key", type=_nonblank, required=True, help="stable command idempotency key")
+    transition.add_argument("--actor", type=_nonblank, default="local")
+    transition.add_argument("--evidence", type=_evidence, metavar="JSON", help="evidence object for gated transitions")
+
+    for name, description in (
+        ("get", "show current task state"),
+        ("events", "show append-only task history"),
+        ("verify", "verify history integrity and reconstruct the current state"),
+        ("next", "show allowed next states and required decision evidence"),
+    ):
+        command = commands.add_parser(name, help=description)
+        command.add_argument("task_id", type=_nonblank)
+
+    commands.add_parser("list", help="list tasks and their current state")
+    brief = commands.add_parser("brief", help="summarize task progress and actionable attention")
+    brief.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    demo = commands.add_parser("demo", help="run a repeatable review-gated offline example")
+    demo.add_argument("--task-id", type=_nonblank, default="demo-review", help="dedicated example task ID")
+    return parser
+
+
+def _demo(store: Store, task_id: str) -> dict[str, Any]:
+    """Run the same sequence on every invocation; command keys make reruns safe."""
+    prefix = f"xuanzhi-demo:{task_id}"
+
+    def step(state: str, revision: int, *, evidence: dict | None = None) -> dict:
+        return store.transition(
+            task_id, state, expected=revision, key=f"{prefix}:{state}",
+            actor="demo", evidence=evidence,
+        )
+
+    created = store.create(task_id, "Review-gated example / 评审验收示例", key=f"{prefix}:create")
+    snapshot = created
+    for revision, state in enumerate(("intake", "planning", "planned", "running", "waiting_review"), 1):
+        snapshot = step(state, revision)
+
+    # This is intentionally rejected on first execution: no evidence for a review decision.
+    # On a replay, the expected revision may also be stale; either way, no event can be added.
+    rejected = False
+    try:
+        store.transition(
+            task_id, "completed", expected=snapshot["revision"],
+            key=f"{prefix}:negative-review-test", actor="demo",
+        )
+    except DomainError:
+        rejected = True
+    if not rejected:
+        raise RuntimeError("demonstration invariant failed: completion without review evidence was accepted")
+
+    evidence = {"review_state": "review_passed", "evidence_ref": "demo:synthetic-review-result"}
+    completed = step("completed", snapshot["revision"], evidence=evidence)
+    replayed = step("completed", snapshot["revision"], evidence=evidence)
+    if completed != replayed:
+        raise RuntimeError("demonstration invariant failed: idempotent result differs")
+
+    return {
+        "task": completed,
+        "missing_review_evidence_rejected": rejected,
+        "idempotent_replay": completed == replayed,
+        "verification": store.verify(task_id),
+        "events": store.events(task_id),
+    }
+
+
+def _execute(args: argparse.Namespace) -> Any:
+    creates_database = args.command in {"create", "demo"}
+    # Only a command specifically creating a task may initialize storage. A typo in
+    # the database path during inspection or transition must not create a database.
+    if not creates_database and not args.db.is_file():
+        raise InputError(f"database does not exist: {args.db}")
+    readonly = args.command in {"get", "events", "list", "verify", "brief", "next"}
+    with Store(args.db, readonly=readonly) as store:
+        if args.command == "create":
+            return store.create(args.task_id, args.title, key=args.key)
+        if args.command == "transition":
+            return store.transition(
+                args.task_id, args.state, expected=args.expected,
+                key=args.key, actor=args.actor, evidence=args.evidence,
+            )
+        if args.command == "get":
+            return store.get(args.task_id)
+        if args.command == "events":
+            return store.events(args.task_id)
+        if args.command == "list":
+            return store.list_tasks()
+        if args.command == "brief":
+            from .brief import build_brief
+            return build_brief(store)
+        if args.command == "verify":
+            return store.verify(args.task_id)
+        if args.command == "next":
+            from .kernel import choices
+            snapshot = store.get(args.task_id)
+            return {
+                "task_id": snapshot["task_id"],
+                "state": snapshot["state"],
+                "revision": snapshot["revision"],
+                "choices": choices(snapshot["state"]),
+            }
+        if args.command == "demo":
+            return _demo(store, args.task_id)
+    raise AssertionError("unknown command")
+
+
+def _emit(value: Any, stream: Any) -> None:
+    try:
+        print(json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, indent=2), file=stream)
+    except UnicodeEncodeError:
+        # Fall back to a portable escaped representation on a legacy terminal.
+        print(json.dumps(value, ensure_ascii=True, allow_nan=False, sort_keys=True, indent=2), file=stream)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Return 0 for success, 2 for bad input, 3 for domain conflict, 1 for storage errors."""
+    try:
+        args = _parser().parse_args(argv)
+        result = _execute(args)
+        if args.command == "brief" and args.format == "markdown":
+            from .brief import render_markdown
+            print(render_markdown(result), end="")
+        else:
+            _emit(result, sys.stdout)
+        return 0
+    except InputError as exc:
+        _emit({"error": {"type": "input", "message": str(exc)}}, sys.stderr)
+        return 2
+    except DomainError as exc:
+        _emit({"error": {"type": "domain", "message": str(exc)}}, sys.stderr)
+        return 3
+    except (OSError, sqlite3.Error) as exc:
+        _emit({"error": {"type": "storage", "message": str(exc)}}, sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        _emit({"error": {"type": "interrupted", "message": "operation interrupted"}}, sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

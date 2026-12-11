@@ -1,1 +1,11 @@
 /.claude
+# Local governance runtime and packaging artifacts
+__pycache__/
+*.py[cod]
+*.db
+*.db-*
+*.sqlite*
+*.egg-info/
+build/
+dist/
+.venv/
