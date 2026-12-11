@@ -31,6 +31,7 @@ Windows 的命令通常是虚拟环境中的 `Scripts/xuanzhi-mcp.exe`。进程�
 | 工具 | 输入要点 | 返回 |
 |---|---|---|
 | task_list | offset、limit（可选，单页至多 500） | 一页任务、总数、下一页位置 |
+| task_handoff | task_id、可选 limit（1..50） | 一致快照中的已核验交接包，包括完整性锚点、有限尾部和合法后继 |
 | task_get | task_id | 当前状态、修订号、时间 |
 | task_next | task_id | 每个合法后继状态和证据要求 |
 | task_events | task_id、可选分页 | 事件及其上下游散列 |

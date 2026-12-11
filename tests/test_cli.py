@@ -59,6 +59,10 @@ class CliTests(unittest.TestCase):
         self.error("get", "nonexistent", code=2)
         self.error("brief", code=2)
         self.error("next", "missing", code=2)
+        self.error("handoff", "missing", code=2)
+        self.error("handoff", "missing", "--limit", "0", code=2)
+        self.error("handoff", "missing", "--limit", "51", code=2)
+        self.error("handoff", "missing", "--limit", "1.0", code=2)
         self.error("transition", "nonexistent", "intake", "--expected", "1", "--key", "missing-db", code=2)
         self.assertFalse(self.db.exists())
 
@@ -116,6 +120,40 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.db.read_bytes(), original)
         result = self.run_cli("next", "not-a-task", code=3)
         self.assertEqual(json.loads(result.stderr)["error"]["type"], "domain")
+        self.assertEqual(self.db.read_bytes(), original)
+
+    def test_handoff_json_and_markdown_are_readonly_bounded_views(self):
+        self.read("create", "handoff", "接手任务", "--key", "handoff:create")
+        for rev, state in enumerate(("intake", "planning", "planned", "running", "waiting_review"), 1):
+            self.read("transition", "handoff", state, "--expected", str(rev), "--key", f"handoff:{state}")
+        before = self.db.read_bytes()
+        packet = self.read("handoff", "handoff", "--format", "json", "--limit", "2")
+        self.assertEqual(packet["schema_version"], 1)
+        self.assertEqual(packet["task"]["title"], "接手任务")
+        self.assertEqual(packet["task"]["revision"], packet["integrity"]["revision"])
+        self.assertEqual(packet["integrity"]["event_count"], 6)
+        self.assertTrue(packet["integrity"]["ok"])
+        self.assertEqual(packet["integrity"]["head_hash"], packet["recent_events"][-1]["hash"])
+        self.assertEqual([event["revision"] for event in packet["recent_events"]], [5, 6])
+        self.assertEqual(packet["omitted_events"], 4)
+        self.assertIn("review_passed", json.dumps(packet["next"]))
+        default = self.read("handoff", "handoff", "--format", "json")
+        self.assertEqual(default["omitted_events"], 0)
+        self.assertEqual(len(default["recent_events"]), 6)
+        markdown = self.run_cli("handoff", "handoff", "--limit", "2")
+        self.assertIn("接手任务", markdown.stdout)
+        self.assertIn("handoff", markdown.stdout)
+        self.assertIn(packet["integrity"]["head_hash"], markdown.stdout)
+        self.assertEqual(markdown.stderr, "")
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_handoff_on_damaged_ledger_fails_instead_of_rendering(self):
+        self.read("create", "damaged", "original", "--key", "damage:create")
+        with sqlite3.connect(self.db) as connection:
+            connection.execute("UPDATE tasks SET title='inconsistent projection' WHERE task_id='damaged'")
+        original = self.db.read_bytes()
+        self.error("handoff", "damaged")
+        self.error("handoff", "damaged", "--format", "json")
         self.assertEqual(self.db.read_bytes(), original)
 
     def test_gated_review_rejected_then_accepted(self):

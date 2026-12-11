@@ -75,6 +75,22 @@ _LIST_PAGE = _input({
     "next_offset": {"type": ["integer", "null"], "minimum": 0},
 }, ("items", "total", "next_offset"))
 
+_HANDOFF = _input({
+    "schema_version": {"type": "integer", "const": 1},
+    "task": _TASK,
+    "integrity": _input({
+        "ok": {"const": True},
+        "revision": _POS,
+        "event_count": _POS,
+        "head_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    }, ("ok", "revision", "event_count", "head_hash")),
+    "recent_events": {"type": "array", "items": {"type": "object"}, "maxItems": 50},
+    "omitted_events": {"type": "integer", "minimum": 0},
+    "next": {"type": "array", "items": _input({
+        "state": _STR, "requires": {"type": "object"},
+    }, ("state", "requires"))},
+}, ("schema_version", "task", "integrity", "recent_events", "omitted_events", "next"))
+
 
 def _tool_specs(write: bool) -> list[dict]:
     """Build deterministic scopes and schemas; tool lists do not depend on requests."""
@@ -95,6 +111,12 @@ def _tool_specs(write: bool) -> list[dict]:
              "task_id": _STR, "state": _STR, "revision": _POS,
              "choices": {"type": "array", "items": {"type": "object"}},
          }, ("task_id", "state", "revision", "choices")), False),
+        ("task_handoff", "Read a verified single-snapshot task handoff: current goal, revision, recent events, "
+         "verified ledger integrity and legal next-state evidence requirements. The hash proves consistency "
+         "within this ledger, not that any external decision or artifact is authentic. Suggested transitions "
+         "are options only, never executed. Limit defaults to 8 and is bounded to 50.",
+         _input({"task_id": _STR, "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 8}},
+                ("task_id",)), _HANDOFF, False),
         ("task_brief", "Summarize the existing ledger's progress and attention groups without a model or network.",
          _input({}), {"type": "object"}, False),
     ]
@@ -139,6 +161,8 @@ def _execute(store: Store, name: str, a: dict) -> Any:
         return store.events_page(a["task_id"], **_page_arguments(a))
     if name == "task_verify":
         return store.verify(a["task_id"])
+    if name == "task_handoff":
+        return store.handoff(a["task_id"], limit=a.get("limit", 8))
     if name == "task_next":
         task = store.get(a["task_id"])
         return {
@@ -207,7 +231,7 @@ def _build_server(store: Store, *, write: bool):
         # The JSON Schema integer type accepts integral floats. The ledger requires
         # exact JSON-decoded integers for SQLite count/offset/revision parameters.
         exact_integer_fields = ("offset", "limit") if name in {"task_list", "task_events"} else (
-            ("expected",) if name == "task_transition" else ()
+            ("expected",) if name == "task_transition" else ("limit",) if name == "task_handoff" else ()
         )
         if any(field in arguments and type(arguments[field]) is not int for field in exact_integer_fields):
             return failed("input", "Pagination and revision fields must be integer JSON values.")

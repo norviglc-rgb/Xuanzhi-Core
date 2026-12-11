@@ -399,6 +399,89 @@ class StoreTest(unittest.TestCase):
             self.assertEqual([item["revision"] for item in page["items"]], [1])
             self.assertEqual(reader.events_page("T-1")["total"], 2)
 
+    def test_handoff_recent_window_and_head_hash(self):
+        self.to_running()
+        for revision in range(5, 19):
+            state = "waiting_external" if revision % 2 else "running"
+            self.store.transition("T-1", state, expected=revision, key=f"handoff-{revision}",
+                                  actor="工程助手", evidence={"进展": "等待依赖" if revision % 2 else "已恢复"})
+        all_events = self.store.events("T-1")
+        current = self.store.get("T-1")
+        result = self.store.handoff("T-1")
+        self.assertEqual(result, {"schema_version": 1, "task": current,
+            "integrity": {"ok": True, "revision": 19, "event_count": 19, "head_hash": all_events[-1]["hash"]},
+            "recent_events": all_events[-8:], "omitted_events": 11, "next": choices("running")})
+        json.dumps(result, ensure_ascii=False)
+        self.assertEqual(result["recent_events"][-1]["actor"], "工程助手")
+        self.assertEqual(result["recent_events"][-1]["evidence"]["进展"], "已恢复")
+        self.assertEqual(self.store.handoff("T-1", limit=1)["recent_events"], all_events[-1:])
+        self.assertEqual(self.store.handoff("T-1", limit=50)["recent_events"], all_events)
+        self.assertEqual(self.store.handoff("T-1", limit=50)["omitted_events"], 0)
+        for invalid in (False, True, 0, -1, 51, "8", 8.0):
+            with self.assertRaises(DomainError):
+                self.store.handoff("T-1", limit=invalid)
+        for task in ("", "不存在"):
+            with self.assertRaises(DomainError):
+                self.store.handoff(task)
+        self.store.transition("T-1", "completed", expected=19, key="closed")
+        terminal = self.store.transition("T-1", "archived", expected=20, key="archive")
+        result = self.store.handoff("T-1", limit=1)
+        self.assertEqual(result["task"], terminal)
+        self.assertEqual(result["next"], [])
+        self.assertEqual(result["recent_events"][0]["hash"], result["integrity"]["head_hash"])
+
+    def test_handoff_full_verification_covers_history_outside_window(self):
+        self.to_running()
+        original_bytes = self.path.read_bytes()
+        with Store(self.path, readonly=True) as other:
+            self.assertEqual(other.handoff("T-1", limit=1)["integrity"]["event_count"], 5)
+        self.assertEqual(self.path.read_bytes(), original_bytes)
+        with sqlite3.connect(self.path) as direct:
+            original = direct.execute("SELECT response FROM receipts WHERE command_key='c'").fetchone()[0]
+            direct.execute("UPDATE receipts SET response='garbage' WHERE command_key='c'")
+        with Store(self.path, readonly=True) as other:
+            with self.assertRaises(DomainError):
+                other.handoff("T-1", limit=1)
+        with sqlite3.connect(self.path) as direct:
+            direct.execute("UPDATE receipts SET response=? WHERE command_key='c'", (original,))
+            direct.execute("UPDATE events SET hash='invalid' WHERE command_key='c'")
+        with self.assertRaises(DomainError):
+            self.store.handoff("T-1", limit=1)
+
+    def test_handoff_one_snapshot_and_streaming_replay_query(self):
+        self.store._db.execute("PRAGMA journal_mode=WAL")
+        self.create()
+        with Store(self.path) as writer, Store(self.path, readonly=True) as reader:
+            sqls = []
+            errors = []
+            writes = []
+            def trace(sql):
+                sqls.append(sql)
+                if "LEFT JOIN receipts AS r" in sql and not writes:
+                    try:
+                        writes.append(writer.transition("T-1", "intake", expected=1, key="concurrent-handoff"))
+                    except Exception as exc:
+                        errors.append(exc)
+            reader._db.set_trace_callback(trace)
+            try:
+                packet = reader.handoff("T-1")
+            finally:
+                reader._db.set_trace_callback(None)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(writes), 1)
+            # One task projection SELECT and one streaming event+receipt SELECT.
+            self.assertEqual(sum(sql.startswith("SELECT") for sql in sqls), 2)
+            self.assertEqual(packet["task"]["revision"], 1)
+            self.assertEqual(packet["integrity"]["revision"], 1)
+            self.assertEqual(packet["integrity"]["event_count"], 1)
+            self.assertEqual(packet["recent_events"][0]["revision"], 1)
+            self.assertEqual(packet["recent_events"][0]["hash"], packet["integrity"]["head_hash"])
+            self.assertEqual(packet["next"], choices("created"))
+            fresh = reader.handoff("T-1")
+            self.assertEqual(fresh["task"], writes[0])
+            self.assertEqual(fresh["integrity"]["revision"], 2)
+            self.assertEqual(fresh["next"], choices("intake"))
+
     def test_unknown_task(self):
         for method in (self.store.get, self.store.events, self.store.verify):
             with self.assertRaises(DomainError):
