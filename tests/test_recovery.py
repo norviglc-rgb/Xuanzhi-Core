@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -85,6 +86,37 @@ class RecoveryTest(unittest.TestCase):
                 backup(self.live, self.copy)
         self.assertEqual(self.copy.read_bytes(), b"winner")
         self.assertEqual(list(self.root.glob(".xuanzhi-backup-*")), [])
+
+    def test_publish_flush_uses_writable_nontruncating_staging_descriptor(self):
+        # Emulate Windows CRT _commit's requirement on every platform: a
+        # zero-byte write fails for a read-only descriptor, changes no bytes
+        # on a writable regular descriptor, and verifies flush precedes link.
+        fsync = os.fsync
+        link = os.link
+        flushed = []
+        published = []
+        def check_flush(fd):
+            metadata = os.fstat(fd)
+            if stat.S_ISREG(metadata.st_mode):
+                self.assertEqual(os.write(fd, b""), 0)
+                flushed.append("file")
+            return fsync(fd)
+        def check_link(staging, target):
+            self.assertEqual(len(flushed), len(published) + 1)
+            published.append(Path(target))
+            return link(staging, target)
+        with patch("xuanzhi.recovery.os.fsync", side_effect=check_flush), patch("xuanzhi.recovery.os.link", side_effect=check_link):
+            receipt = backup(self.live, self.copy)
+            recovered = recover_task(self.copy,self.target,"原任务",new_task_id="new",key="recover")
+            before = self.copy.read_bytes()
+            with self.assertRaises(DomainError):
+                backup(self.live, self.copy)
+            self.assertEqual(self.copy.read_bytes(), before)
+        self.assertEqual(published, [self.copy,self.target])
+        self.assertEqual(len(flushed), 2)
+        self.assertEqual(receipt["sha256"], hashlib.sha256(self.copy.read_bytes()).hexdigest())
+        with Store(self.target,readonly=True) as store:
+            self.assertEqual(store.get("new"), recovered["task"])
 
     def test_online_backup_while_real_wal_writer_has_uncommitted_changes(self):
         with Store(self.live) as store:

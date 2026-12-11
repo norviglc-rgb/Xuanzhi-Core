@@ -254,7 +254,10 @@ def backup(source: PathLike, destination: PathLike) -> dict[str, Any]:
 
 
 def _publish(staging: Path, target: Path) -> None:
-    with staging.open("rb") as stream:
+    # Windows CRT _commit/fsync requires a writable file descriptor. The
+    # staging file belongs to this invocation, and r+b neither truncates it
+    # nor changes its verified bytes; never flush the destination directly.
+    with staging.open("r+b") as stream:
         os.fsync(stream.fileno())
     _assert_new_destination(target)
     try:
