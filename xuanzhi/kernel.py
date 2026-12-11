@@ -179,6 +179,58 @@ CREATE TABLE IF NOT EXISTS receipts (
 );
 """
 _PUBLIC_FIELDS = ("task_id", "title", "state", "revision", "created_at", "updated_at")
+_EVENT_FIELDS = {"task_id", "title", "revision", "from_state", "state", "actor", "evidence", "key", "at", "prev_hash"}
+
+
+def _decode_object(raw: Any, fields: set[str], label: str) -> dict[str, Any]:
+    def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = {}
+        for name, value in pairs:
+            if name in result:
+                raise DomainError(f"invalid serialized {label}: duplicate keys")
+            result[name] = value
+        return result
+
+    try:
+        if not isinstance(raw, str):
+            raise DomainError(f"invalid serialized {label}: expected text")
+        value = json.loads(raw, object_pairs_hook=reject_duplicates)
+        if type(value) is not dict or set(value) != fields:
+            raise DomainError(f"invalid serialized {label}: object fields differ")
+        _json(value).encode("utf-8")  # reject nonfinite values and invalid UTF-8
+        return value
+    except DomainError:
+        raise
+    except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
+        raise DomainError(f"invalid serialized {label}") from exc
+
+
+def _stored_snapshot(raw: Any) -> dict[str, Any]:
+    value = _decode_object(raw, set(_PUBLIC_FIELDS), "command receipt")
+    _validate_snapshot(value)
+    return value
+
+
+def _validate_snapshot(value: dict[str, Any]) -> None:
+    for field in ("task_id", "title", "state", "created_at", "updated_at"):
+        _text(value[field], field)
+    if value["state"] not in ALLOWED or type(value["revision"]) is not int or value["revision"] < 1:
+        raise DomainError("invalid task snapshot")
+
+
+def _event_body(row: sqlite3.Row) -> dict[str, Any]:
+    body = _decode_object(row["body"], _EVENT_FIELDS, "event")
+    for field in ("task_id", "title", "state", "actor", "key", "at"):
+        _text(body[field], field)
+    if (type(body["revision"]) is not int or body["revision"] < 1
+            or body["revision"] != row["revision"] or body["task_id"] != row["task_id"]
+            or body["key"] != row["command_key"] or body["state"] not in ALLOWED
+            or (body["from_state"] is not None and (not isinstance(body["from_state"], str) or body["from_state"] not in ALLOWED))
+            or type(body["evidence"]) is not dict or _digest(body) != row["hash"]):
+        raise DomainError("invalid serialized event or integrity hash")
+    _evidence(body["evidence"])
+    return body
+
 
 
 class Store:
@@ -248,16 +300,56 @@ class Store:
         if self._schema_identity() != (_APPLICATION_ID, _SCHEMA_VERSION):
             raise DomainError("foreign or unsupported task ledger format")
         required = {
-            "tasks": {*_PUBLIC_FIELDS, "last_hash"},
-            "events": {"task_id", "revision", "command_key", "body", "hash"},
-            "receipts": {"command_key", "request_hash", "response"},
+            "tasks": (*_PUBLIC_FIELDS, "last_hash"),
+            "events": ("task_id", "revision", "command_key", "body", "hash"),
+            "receipts": ("command_key", "request_hash", "response"),
+        }
+        primary = {"tasks": ("task_id",), "events": ("task_id", "revision"),
+                   "receipts": ("command_key",)}
+        # The original v1 declarations use TEXT PRIMARY KEY for these two
+        # columns, for which SQLite reports notnull=0. Retain that valid v1
+        # layout without migration; every other column explicitly requires
+        # NOT NULL. Reject a legacy-null identifier rather than silently use it.
+        legacy_nullable_pk = {("tasks", "task_id"), ("receipts", "command_key")}
+        foreign = {
+            "tasks": set(),
+            "events": {("tasks", "task_id", "task_id", "NO ACTION", "NO ACTION", "NONE")},
+            "receipts": {("events", "command_key", "command_key", "NO ACTION", "NO ACTION", "NONE")},
         }
         tables = {row[0] for row in self._db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if {name for name in tables if not name.startswith("sqlite_")} != set(required):
             raise DomainError("not a valid task ledger")
         for table, expected in required.items():
-            if table not in tables or {row[1] for row in self._db.execute(f"PRAGMA table_info({table})")} != expected:
-                raise DomainError("not a valid task ledger")
+            columns = self._db.execute(f"PRAGMA table_xinfo({table})").fetchall()
+            if tuple(row[1] for row in columns) != expected:
+                raise DomainError(f"invalid schema columns: {table}")
+            for row in columns:
+                _, name, kind, notnull, default, pk, hidden = row
+                required_pk = primary[table].index(name) + 1 if name in primary[table] else 0
+                required_type = "INTEGER" if name == "revision" else "TEXT"
+                if (kind.upper() != required_type or pk != required_pk or default is not None
+                        or hidden or (not notnull and (table, name) not in legacy_nullable_pk)):
+                    raise DomainError(f"invalid schema constraint: {table}.{name}")
+                if (table, name) in legacy_nullable_pk and not notnull:
+                    # Names are from the fixed expected schema, not user input.
+                    if self._db.execute(f"SELECT 1 FROM {table} WHERE {name} IS NULL LIMIT 1").fetchone():
+                        raise DomainError(f"null primary identifier: {table}.{name}")
+            actual_unique = []
+            for index in self._db.execute(f"PRAGMA index_list({table})"):
+                if not index[2]:
+                    continue
+                parts = self._db.execute("SELECT * FROM pragma_index_xinfo(?)", (index[1],))
+                keys = tuple((part[2], part[3], part[4]) for part in parts if part[5])
+                actual_unique.append((index[3], index[4], keys))
+            expected_unique = [("pk", 0, tuple((name, 0, "BINARY") for name in primary[table]))]
+            if table == "events":
+                expected_unique.append(("u", 0, (("command_key", 0, "BINARY"),)))
+            if sorted(actual_unique, key=repr) != sorted(expected_unique, key=repr):
+                raise DomainError(f"invalid unique/primary index constraints: {table}")
+            fks = self._db.execute(f"PRAGMA foreign_key_list({table})").fetchall()
+            if (len(fks) != len(foreign[table]) or any(row[1] != 0 for row in fks)
+                    or {tuple(row)[2:] for row in fks} != foreign[table]):
+                raise DomainError(f"invalid foreign key constraints: {table}")
 
     def __enter__(self) -> Store:
         return self
@@ -292,7 +384,9 @@ class Store:
 
     @staticmethod
     def _public(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
-        return {field: row[field] for field in _PUBLIC_FIELDS}
+        value = {field: row[field] for field in _PUBLIC_FIELDS}
+        _validate_snapshot(value)
+        return value
 
     @staticmethod
     def _receipt(db: sqlite3.Connection, key: str, request: dict[str, Any]) -> dict[str, Any] | None:
@@ -301,7 +395,20 @@ class Store:
             return None
         if saved["request_hash"] != _digest(request):
             raise DomainError(f"command key already used for a different request: {key}")
-        return json.loads(saved["response"])
+        snapshot = _stored_snapshot(saved["response"])
+        event = db.execute("SELECT * FROM events WHERE command_key = ?", (key,)).fetchone()
+        if event is None:
+            raise DomainError("command receipt is missing its event")
+        body = _event_body(event)
+        if (snapshot["task_id"] != body["task_id"] or snapshot["title"] != body["title"]
+                or snapshot["state"] != body["state"] or snapshot["revision"] != body["revision"]
+                or snapshot["updated_at"] != body["at"]):
+            raise DomainError("invalid command receipt: event and response differ")
+        if (snapshot["task_id"] != request["task_id"]
+                or (request["operation"] == "create" and (snapshot["revision"] != 1 or snapshot["state"] != "created" or snapshot["title"] != request["title"] or snapshot["created_at"] != body["at"]))
+                or (request["operation"] == "transition" and (snapshot["revision"] != request["expected"] + 1 or snapshot["state"] != request["state"]))):
+            raise DomainError("invalid command receipt: request and response differ")
+        return snapshot
 
     @staticmethod
     def _record(db: sqlite3.Connection, body: dict[str, Any], request: dict[str, Any], snapshot: dict[str, Any]) -> None:
@@ -379,7 +486,7 @@ class Store:
         with self._transaction(write=False) as db:
             task_id = _text(task_id, "task_id")
             self._task(db, task_id)
-            return [dict(json.loads(row["body"]), hash=row["hash"]) for row in self._rows(db, task_id)]
+            return [dict(_event_body(row), hash=row["hash"]) for row in self._rows(db, task_id)]
 
     def verify(self, task_id: str) -> dict[str, Any]:
         """Replay a consistent database snapshot; fail on ledger/projection mismatch.
@@ -395,15 +502,9 @@ class Store:
             before: dict[str, Any] | None = None
             try:
                 for revision, row in enumerate(rows, 1):
-                    body = json.loads(row["body"])
-                    _evidence(body["evidence"])
-                    if (set(body) != {"task_id", "title", "revision", "from_state", "state", "actor", "evidence", "key", "at", "prev_hash"}
-                            or body["revision"] != revision or row["revision"] != revision
-                            or body["task_id"] != task_id or body["prev_hash"] != prev_hash
-                            or body["key"] != row["command_key"] or _digest(body) != row["hash"]):
+                    body = _event_body(row)
+                    if body["revision"] != revision or body["prev_hash"] != prev_hash:
                         raise DomainError(f"invalid event chain at revision {revision}")
-                    for field in ("title", "actor", "key", "at"):
-                        _text(body[field], field)
                     if before is None:
                         if body["state"] != "created" or body["from_state"] is not None or body["evidence"] or body["actor"] != "local":
                             raise DomainError("invalid creation event")

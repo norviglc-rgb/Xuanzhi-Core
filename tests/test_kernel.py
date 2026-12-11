@@ -8,7 +8,7 @@ import threading
 import tempfile
 import unittest
 
-from xuanzhi.kernel import ALLOWED, DomainError, Store, choices
+from xuanzhi.kernel import ALLOWED, DomainError, Store, choices, _APPLICATION_ID, _SCHEMA_VERSION, _SCHEMA
 
 
 class StoreTest(unittest.TestCase):
@@ -228,6 +228,63 @@ class StoreTest(unittest.TestCase):
             with self.assertRaises(DomainError):
                 Store(self.path, readonly=readonly)
             self.assertEqual(self.path.read_bytes(), before)
+
+    def test_marked_schema_missing_constraints_is_rejected_without_mutation(self):
+        alterations = {
+            "primary": ("task_id TEXT PRIMARY KEY", "task_id TEXT"),
+            "unique": ("command_key TEXT NOT NULL UNIQUE", "command_key TEXT NOT NULL"),
+            "not-null": ("title TEXT NOT NULL", "title TEXT"),
+            "foreign-task": ("task_id TEXT NOT NULL REFERENCES tasks(task_id)", "task_id TEXT NOT NULL"),
+            "foreign-event": ("command_key TEXT PRIMARY KEY REFERENCES events(command_key)", "command_key TEXT PRIMARY KEY"),
+            "foreign-action": ("REFERENCES tasks(task_id)", "REFERENCES tasks(task_id) ON DELETE CASCADE"),
+            "partial-unique": ("command_key TEXT NOT NULL UNIQUE", "command_key TEXT NOT NULL"),
+            "type": ("title TEXT NOT NULL", "title BLOB NOT NULL"),
+            "collation": ("command_key TEXT NOT NULL UNIQUE", "command_key TEXT COLLATE NOCASE NOT NULL UNIQUE"),
+        }
+        for defect, (old, new) in alterations.items():
+            with self.subTest(defect=defect):
+                path = self.path.with_name(f"defect-{defect}.sqlite")
+                with sqlite3.connect(path) as direct:
+                    direct.executescript(_SCHEMA.replace(old, new))
+                    if defect == "partial-unique":
+                        direct.execute("CREATE UNIQUE INDEX partial_cmd ON events(command_key) WHERE revision > 1")
+                    direct.execute(f"PRAGMA application_id={_APPLICATION_ID}")
+                    direct.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+                before = path.read_bytes()
+                for readonly in (False, True):
+                    with self.assertRaises(DomainError):
+                        Store(path, readonly=readonly)
+                    self.assertEqual(path.read_bytes(), before)
+        # Our actual v1 schema remains usable with no migration.
+        with Store(self.path, readonly=True) as other:
+            self.assertEqual(other.list_tasks(), [])
+
+    def test_malformed_event_receipt_all_read_paths_raise_domain_error(self):
+        self.create()
+        self.store.transition("T-1", "intake", expected=1, key="s")
+        with sqlite3.connect(self.path) as direct:
+            old_body = direct.execute("SELECT body FROM events WHERE command_key='s'").fetchone()[0]
+            old_receipt = direct.execute("SELECT response FROM receipts WHERE command_key='s'").fetchone()[0]
+        for malformed in ("not json", "[]", "{}", "{\"a\":1,\"a\":2}", "{\"a\":NaN}", "9" * 10000):
+            with self.subTest(location="receipt", malformed=malformed[:20]):
+                with sqlite3.connect(self.path) as direct:
+                    direct.execute("UPDATE receipts SET response=? WHERE command_key='s'", (malformed,))
+                with self.assertRaises(DomainError):
+                    self.store.transition("T-1", "intake", expected=1, key="s")
+                with self.assertRaises(DomainError):
+                    self.store.verify("T-1")
+                self.assertEqual(self.store.get("T-1")["revision"], 2)
+            with self.subTest(location="event", malformed=malformed[:20]):
+                with sqlite3.connect(self.path) as direct:
+                    direct.execute("UPDATE receipts SET response=? WHERE command_key='s'", (old_receipt,))
+                    direct.execute("UPDATE events SET body=? WHERE command_key='s'", (malformed,))
+                for operation in (lambda: self.store.events("T-1"), lambda: self.store.verify("T-1"),
+                                  lambda: self.store.transition("T-1", "intake", expected=1, key="s")):
+                    with self.assertRaises(DomainError):
+                        operation()
+                with sqlite3.connect(self.path) as direct:
+                    direct.execute("UPDATE events SET body=? WHERE command_key='s'", (old_body,))
+        self.assertTrue(self.store.verify("T-1")["ok"])
 
     def test_concurrent_initialization_and_uri_path(self):
         path = self.path.with_name("path#with?delimiters.sqlite")
