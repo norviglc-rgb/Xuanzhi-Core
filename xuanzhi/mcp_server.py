@@ -1,0 +1,271 @@
+"""Optional official MCP SDK adapter for one local governance ledger.
+
+Uses the MCP Python SDK v1 standard stdio transport and initialization
+lifecycle (through protocol revision 2025-11-25). No HTTP listener, shell,
+arbitrary SQL, database selection in tool arguments, or external executors.
+
+Install with the `mcp` project extra. Run:
+    python -m xuanzhi.mcp_server --db tasks.db
+    python -m xuanzhi.mcp_server --db tasks.db --write
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sqlite3
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .brief import build_brief
+from .kernel import DomainError, Store, choices
+
+
+_STR: dict[str, Any] = {"type": "string", "minLength": 1}
+_POS: dict[str, Any] = {"type": "integer", "minimum": 1}
+_PAGE = {
+    "offset": {"type": "integer", "minimum": 0, "maximum": 2**53 - 1, "default": 0},
+    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100},
+}
+
+
+def _input(properties: dict, required: Sequence[str] = ()) -> dict:
+    return {
+        "type": "object", "properties": properties,
+        "required": list(required), "additionalProperties": False,
+    }
+
+
+def _output(data_schema: dict) -> dict:
+    """Common result envelope with explicitly described successful content."""
+    return {
+        "type": "object",
+        "properties": {
+            "ok": {"type": "boolean"},
+            "data": data_schema,
+            "error": {
+                "type": "object",
+                "properties": {
+                    "type": {"type": "string"},
+                    "message": {"type": "string"},
+                },
+                "required": ["type", "message"],
+                "additionalProperties": False,
+            },
+        },
+        "required": ["ok"],
+        "additionalProperties": False,
+        "oneOf": [
+            {"properties": {"ok": {"const": True}}, "required": ["data"], "not": {"required": ["error"]}},
+            {"properties": {"ok": {"const": False}}, "required": ["error"], "not": {"required": ["data"]}},
+        ],
+    }
+
+
+_TASK = _input({
+    "task_id": _STR, "title": _STR, "state": _STR, "revision": _POS,
+    "created_at": _STR, "updated_at": _STR,
+}, ("task_id", "title", "state", "revision", "created_at", "updated_at"))
+_LIST_PAGE = _input({
+    "items": {"type": "array", "items": {"type": "object"}},
+    "total": {"type": "integer", "minimum": 0},
+    "next_offset": {"type": ["integer", "null"], "minimum": 0},
+}, ("items", "total", "next_offset"))
+
+
+def _tool_specs(write: bool) -> list[dict]:
+    """Build deterministic scopes and schemas; tool lists do not depend on requests."""
+    tools = [
+        ("task_list", "List task snapshots in a page (default 100, maximum 500).",
+         _input(dict(_PAGE)), _LIST_PAGE, False),
+        ("task_get", "Get the current state and revision of one task.",
+         _input({"task_id": _STR}, ("task_id",)), _TASK, False),
+        ("task_events", "Read a task's ordered event history, including evidence references and hashes.",
+         _input({"task_id": _STR, **_PAGE}, ("task_id",)), _LIST_PAGE, False),
+        ("task_verify", "Replay and verify a task's history against its current state.",
+         _input({"task_id": _STR}, ("task_id",)), _input({
+             "task_id": _STR, "ok": {"type": "boolean"},
+             "revision": _POS, "event_count": _POS,
+         }, ("task_id", "ok", "revision", "event_count")), False),
+        ("task_next", "Read the task revision, legal transitions and any required evidence.",
+         _input({"task_id": _STR}, ("task_id",)), _input({
+             "task_id": _STR, "state": _STR, "revision": _POS,
+             "choices": {"type": "array", "items": {"type": "object"}},
+         }, ("task_id", "state", "revision", "choices")), False),
+        ("task_brief", "Summarize the existing ledger's progress and attention groups without a model or network.",
+         _input({}), {"type": "object"}, False),
+    ]
+    if write:
+        tools.extend([
+            ("task_create", "Create one task at revision 1. Reuse the same key for an identical retry.",
+             _input({"task_id": _STR, "title": _STR, "key": _STR}, ("task_id", "title", "key")),
+             _TASK, True),
+            ("task_transition", "Append a governance transition with an expected revision and stable command key. "
+             "Use task_next for the legal states and decision evidence. An evidence_ref is a reference to a "
+             "decision, not proof of its origin or authority. Do not include credentials.",
+             _input({
+                 "task_id": _STR, "state": _STR, "expected": _POS, "key": _STR,
+                 "actor": {**_STR, "default": "mcp"},
+                 "evidence": {"type": "object", "description": "Non-secret decision metadata only."},
+             }, ("task_id", "state", "expected", "key")), _TASK, True),
+        ])
+    return [
+        {
+            "name": name, "description": description, "inputSchema": schema,
+            "outputSchema": _output(output),
+            "annotations": {
+                "readOnlyHint": not mutating,
+                "destructiveHint": name == "task_transition",
+                "idempotentHint": True, "openWorldHint": False,
+            },
+        }
+        for name, description, schema, output, mutating in tools
+    ]
+
+
+def _page_arguments(arguments: dict) -> dict:
+    return {"offset": arguments.get("offset", 0), "limit": arguments.get("limit", 100)}
+
+
+def _execute(store: Store, name: str, a: dict) -> Any:
+    if name == "task_list":
+        return store.list_tasks_page(**_page_arguments(a))
+    if name == "task_get":
+        return store.get(a["task_id"])
+    if name == "task_events":
+        return store.events_page(a["task_id"], **_page_arguments(a))
+    if name == "task_verify":
+        return store.verify(a["task_id"])
+    if name == "task_next":
+        task = store.get(a["task_id"])
+        return {
+            "task_id": task["task_id"], "state": task["state"], "revision": task["revision"],
+            "choices": choices(task["state"]),
+        }
+    if name == "task_brief":
+        return build_brief(store)
+    if name == "task_create":
+        return store.create(a["task_id"], a["title"], key=a["key"])
+    if name == "task_transition":
+        return store.transition(
+            a["task_id"], a["state"], expected=a["expected"], key=a["key"],
+            actor=a.get("actor", "mcp"), evidence=a.get("evidence"),
+        )
+    raise AssertionError("dispatch has no matching tool")
+
+
+def _build_server(store: Store, *, write: bool):
+    # Keep the base package and CLI importable without optional dependencies.
+    import anyio
+    from jsonschema import Draft202012Validator
+    from mcp import types
+    from mcp.server import Server
+    from mcp.shared.exceptions import McpError
+
+    instructions = (
+        "Local task governance ledger. All tools use the one database selected at process start. "
+        "Use task_next before transitions; pass an expected revision and reuse the original command key after "
+        "an ambiguous failure. Evidence references are metadata recorded by the caller; this server neither "
+        "executes tasks nor authenticates review claims. Do not store secrets in task content."
+        if write else
+        "Read-only local task governance ledger. No task mutations are exposed by this server."
+    )
+    server = Server("xuanzhi-core", version=__version__, instructions=instructions)
+    definitions = {spec["name"]: types.Tool.model_validate(spec) for spec in _tool_specs(write)}
+    validators = {name: Draft202012Validator(tool.inputSchema) for name, tool in definitions.items()}
+    output_validators = {name: Draft202012Validator(tool.outputSchema) for name, tool in definitions.items()}
+
+    @server.list_tools()
+    async def list_tools():
+        return list(definitions.values())
+
+    def response(payload: dict, *, error: bool = False):
+        return types.ServerResult(types.CallToolResult(
+            content=[types.TextContent(type="text", text=json.dumps(payload, ensure_ascii=True, allow_nan=False))],
+            structuredContent=payload, isError=error,
+        ))
+
+    def failed(kind: str, message: str):
+        return response({"ok": False, "error": {"type": kind, "message": message}}, error=True)
+
+    async def call_tool(req: types.CallToolRequest):
+        name = req.params.name
+        if name not in definitions:
+            # Distinguish protocol-level unknown/unavailable tool from execution error.
+            raise McpError(types.ErrorData(
+                code=types.INVALID_PARAMS, message="Unknown tool or unavailable in this server scope",
+            ))
+        arguments = req.params.arguments if req.params.arguments is not None else {}
+        invalid = next(validators[name].iter_errors(arguments), None)
+        if invalid is not None:
+            # Validation errors identify the schema rule, not arbitrary rejected values.
+            path = ".".join(str(part) for part in invalid.absolute_path)
+            return failed("input", f"Tool arguments violate {invalid.validator} at arguments{'.' + path if path else ''}; see tools/list.")
+        # The JSON Schema integer type accepts integral floats. The ledger requires
+        # exact JSON-decoded integers for SQLite count/offset/revision parameters.
+        exact_integer_fields = ("offset", "limit") if name in {"task_list", "task_events"} else (
+            ("expected",) if name == "task_transition" else ()
+        )
+        if any(field in arguments and type(arguments[field]) is not int for field in exact_integer_fields):
+            return failed("input", "Pagination and revision fields must be integer JSON values.")
+        try:
+            # SQLite access is a bounded synchronous operation. Running it in a worker
+            # thread keeps the protocol loop responsive to cancellation and pings.
+            data = await anyio.to_thread.run_sync(_execute, store, name, arguments)
+            result = {"ok": True, "data": data}
+            output_validators[name].validate(result)
+            return response(result)
+        except DomainError as exc:
+            return failed("domain", str(exc))
+        except (OSError, sqlite3.Error):
+            return failed("storage", "Ledger operation failed; check the configured database and retry with the same key.")
+
+    # The SDK's call_tool decorator folds unknown-tool protocol errors into
+    # execution errors. Use its typed request handler registration for the
+    # normative JSON-RPC error in that case; the SDK still owns all framing,
+    # lifecycle, cancellation, request validation, and response transmission.
+    server.request_handlers[types.CallToolRequest] = call_tool
+    return server
+
+
+async def _serve(store: Store, *, write: bool) -> None:
+    from mcp.server.stdio import stdio_server
+    server = _build_server(store, write=write)
+    async with stdio_server() as (read_stream, write_stream):
+        await server.run(read_stream, write_stream, server.create_initialization_options())
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="xuanzhi-mcp", description="Serve one local Xuanzhi ledger over standard MCP stdio.",
+    )
+    parser.add_argument("--db", required=True, type=Path, help="Explicit local SQLite ledger path")
+    parser.add_argument("--write", action="store_true", help="Enable initialization and task mutations; default is read-only")
+    args = parser.parse_args(argv)
+    try:
+        import mcp  # noqa: F401 — optional dependency gate before opening/creating storage
+        import jsonschema  # noqa: F401
+    except ImportError:
+        print("MCP support requires the optional dependency: pip install 'xuanzhi-core[mcp]'", file=sys.stderr)
+        return 2
+    try:
+        if str(args.db) == ":memory:":
+            raise DomainError("stdio server requires an explicit durable ledger file")
+        with Store(args.db.resolve(), readonly=not args.write) as store:
+            asyncio.run(_serve(store, write=args.write))
+        return 0
+    except DomainError as exc:
+        print(f"Ledger cannot be opened: {exc}", file=sys.stderr)
+        return 2
+    except (OSError, sqlite3.Error):
+        print("Unable to open or serve the configured ledger.", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

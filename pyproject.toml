@@ -4,15 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "xuanzhi-core"
-version = "0.1.0"
+version = "0.2.0"
 description = "A local-first, verifiable governance ledger for people and agent teams."
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
 dependencies = []
 
+[project.optional-dependencies]
+mcp = ["mcp>=1.29,<2", "jsonschema>=4.18,<5", "anyio>=4.5,<5"]
+
 [project.scripts]
 xuanzhi = "xuanzhi.cli:main"
+xuanzhi-mcp = "xuanzhi.mcp_server:main"
 
 [project.urls]
 Repository = "https://github.com/norviglc-rgb/Xuanzhi-Core"
