@@ -7,6 +7,7 @@ of external decisions and supplies a reference to them, not credentials.
 """
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
@@ -528,42 +529,81 @@ class Store:
                 (task_id, limit, offset))]
             return _page_result(items, total, offset)
 
+    def _replay(self, db: sqlite3.Connection, task: dict[str, Any], head_hash: str,
+                *, limit: int = 0) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Replay all events and receipts; retain at most `limit` recent bodies.
+
+        The caller must hold the task's read snapshot. The indexed join avoids
+        a second query/parse per event; iteration keeps memory bounded.
+        """
+        task_id = task["task_id"]
+        rows = db.execute("""SELECT e.*, r.request_hash AS receipt_request_hash,
+                                      r.response AS receipt_response
+                               FROM events AS e
+                               LEFT JOIN receipts AS r ON e.command_key = r.command_key
+                               WHERE e.task_id = ? ORDER BY e.revision""", (task_id,))
+        recent: deque[dict[str, Any]] = deque(maxlen=limit)
+        prev_hash = None
+        before: dict[str, Any] | None = None
+        count = 0
+        for count, row in enumerate(rows, 1):
+            body = _event_body(row)
+            if body["revision"] != count or body["prev_hash"] != prev_hash:
+                raise DomainError(f"invalid event chain at revision {count}")
+            if before is None:
+                if (body["state"] != "created" or body["from_state"] is not None
+                        or body["evidence"] or body["actor"] != "local"):
+                    raise DomainError("invalid creation event")
+                request = dict(operation="create", task_id=task_id, title=body["title"])
+                created_at = body["at"]
+            else:
+                if body["from_state"] != before["state"] or body["title"] != before["title"]:
+                    raise DomainError(f"invalid replay at revision {count}")
+                _guard(body["from_state"], body["state"], body["evidence"])
+                request = dict(operation="transition", task_id=task_id, state=body["state"],
+                               expected=count - 1, actor=body["actor"], evidence=body["evidence"])
+                created_at = before["created_at"]
+            before = dict(task_id=task_id, title=body["title"], revision=count,
+                          state=body["state"], created_at=created_at, updated_at=body["at"])
+            if (row["receipt_request_hash"] != _digest(request)
+                    or _stored_snapshot(row["receipt_response"]) != before):
+                raise DomainError(f"invalid command receipt at revision {count}")
+            prev_hash = row["hash"]
+            if limit:
+                recent.append(dict(body, hash=prev_hash))
+        if before != task or prev_hash != head_hash:
+            raise DomainError("task projection differs from event history")
+        return dict(ok=True, revision=task["revision"], event_count=count,
+                    head_hash=prev_hash), list(recent)
+
     def verify(self, task_id: str) -> dict[str, Any]:
         """Replay a consistent database snapshot; fail on ledger/projection mismatch.
 
         SHA-256 links detect corruption/accidental mutation, but are not signatures
         and cannot defend against an adversary who can replace the entire database.
         """
+        task_id = _text(task_id, "task_id")
         with self._transaction(write=False) as db:
-            task_id = _text(task_id, "task_id")
-            current = self._task(db, task_id)
-            rows = self._rows(db, task_id)
-            prev_hash = None
-            before: dict[str, Any] | None = None
-            try:
-                for revision, row in enumerate(rows, 1):
-                    body = _event_body(row)
-                    if body["revision"] != revision or body["prev_hash"] != prev_hash:
-                        raise DomainError(f"invalid event chain at revision {revision}")
-                    if before is None:
-                        if body["state"] != "created" or body["from_state"] is not None or body["evidence"] or body["actor"] != "local":
-                            raise DomainError("invalid creation event")
-                        request = dict(operation="create", task_id=task_id, title=body["title"])
-                        created_at = body["at"]
-                    else:
-                        if body["from_state"] != before["state"] or body["title"] != before["title"]:
-                            raise DomainError(f"invalid replay at revision {revision}")
-                        _guard(body["from_state"], body["state"], body["evidence"])
-                        request = dict(operation="transition", task_id=task_id, state=body["state"],
-                                       expected=revision - 1, actor=body["actor"], evidence=body["evidence"])
-                        created_at = before["created_at"]
-                    before = dict(task_id=task_id, title=body["title"], revision=revision,
-                                  state=body["state"], created_at=created_at, updated_at=body["at"])
-                    if self._receipt(db, body["key"], request) != before:
-                        raise DomainError(f"invalid command receipt at revision {revision}")
-                    prev_hash = row["hash"]
-            except (TypeError, KeyError, AttributeError, json.JSONDecodeError) as exc:
-                raise DomainError("invalid serialized event/receipt") from exc
-            if before != self._public(current) or prev_hash != current["last_hash"]:
-                raise DomainError("task projection differs from event history")
-            return dict(task_id=task_id, ok=True, revision=current["revision"], event_count=len(rows))
+            row = self._task(db, task_id)
+            integrity, _ = self._replay(db, self._public(row), row["last_hash"])
+            # Preserve the existing verification API; handoff adds the head hash.
+            return dict(task_id=task_id, ok=True, revision=integrity["revision"],
+                        event_count=integrity["event_count"])
+
+    def handoff(self, task_id: str, *, limit: int = 8) -> dict[str, Any]:
+        """Return a verified, bounded task handoff from one read snapshot.
+
+        The complete history (including receipts) is replayed, even if only a
+        small recent window is requested. A corrupt or absent task raises
+        DomainError; no partial handoff is returned. The next choices describe
+        local transition rules, not authority to execute external actions.
+        """
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise DomainError("handoff limit must be an integer between 1 and 50")
+        task_id = _text(task_id, "task_id")
+        with self._transaction(write=False) as db:
+            row = self._task(db, task_id)
+            task = self._public(row)
+            integrity, recent = self._replay(db, task, row["last_hash"], limit=limit)
+            return dict(schema_version=1, task=task, integrity=integrity, recent_events=recent,
+                        omitted_events=integrity["event_count"] - len(recent), next=choices(task["state"]))

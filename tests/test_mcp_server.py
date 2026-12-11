@@ -114,7 +114,7 @@ class McpServerTests(unittest.TestCase):
                     result = await session.list_tools()
                     names = {tool.name for tool in result.tools}
                     self.assertEqual(names, {"task_list", "task_get", "task_events", "task_verify",
-                                                 "task_next", "task_brief", "task_create", "task_transition"})
+                                                 "task_next", "task_brief", "task_handoff", "task_create", "task_transition"})
                     for tool in result.tools:
                         self.assertIsNotNone(tool.outputSchema)
                         self.assertFalse(tool.annotations.openWorldHint)
@@ -138,6 +138,19 @@ class McpServerTests(unittest.TestCase):
                     next_result = await success(session, "task_next", {"task_id": "验收"})
                     self.assertEqual(next_result["revision"], 6)
                     self.assertIn("review_passed", json.dumps(next_result["choices"]))
+                    handoff = await success(session, "task_handoff", {"task_id": "验收", "limit": 2})
+                    self.assertEqual(handoff["schema_version"], 1)
+                    self.assertEqual(handoff["task"]["state"], "waiting_review")
+                    self.assertEqual(handoff["task"]["revision"], handoff["integrity"]["revision"])
+                    self.assertTrue(handoff["integrity"]["ok"])
+                    self.assertEqual(handoff["integrity"]["event_count"], 6)
+                    self.assertEqual(handoff["omitted_events"], 4)
+                    self.assertEqual([event["revision"] for event in handoff["recent_events"]], [5, 6])
+                    self.assertEqual(handoff["integrity"]["head_hash"], handoff["recent_events"][-1]["hash"])
+                    self.assertEqual(handoff["next"], next_result["choices"])
+                    for invalid in (True, 1.0, 0, 51):
+                        await error(session, "task_handoff", {"task_id": "验收", "limit": invalid}, "input")
+                    await error(session, "task_handoff", {"task_id": "验收", "path": "other.db"}, "input")
 
                     complete = {"task_id": "验收", "state": "completed", "expected": 6, "key": "mcp:done"}
                     await error(session, "task_transition", complete, "domain")
@@ -157,6 +170,10 @@ class McpServerTests(unittest.TestCase):
                     self.assertTrue((await success(session, "task_verify", {"task_id": "验收"}))["ok"])
                     self.assertEqual((await success(session, "task_list"))["total"], 1)
                     self.assertEqual((await success(session, "task_brief"))["total"], 1)
+                    completed_handoff = await success(session, "task_handoff", {"task_id": "验收"})
+                    self.assertEqual(completed_handoff["task"], final)
+                    self.assertEqual(completed_handoff["omitted_events"], 0)
+                    self.assertEqual(completed_handoff["integrity"]["event_count"], 7)
                     await error(session, "task_events", {"task_id": "验收", "limit": 501}, "input")
                     await error(session, "task_events", {"task_id": "验收", "offset": 2**53}, "input")
                     await error(session, "task_list", {"offset": 2**100}, "input")
@@ -178,10 +195,15 @@ class McpServerTests(unittest.TestCase):
                 async with ClientSession(reader, writer) as session:
                     await session.initialize()
                     listing = await session.list_tools()
-                    self.assertEqual(len(listing.tools), 6)
+                    self.assertEqual(len(listing.tools), 7)
                     self.assertTrue(all(tool.annotations.readOnlyHint for tool in listing.tools))
                     self.assertEqual((await success(session, "task_get", {"task_id": "验收"}))["state"], "completed")
                     self.assertEqual((await success(session, "task_verify", {"task_id": "验收"}))["event_count"], 7)
+                    self.assertEqual(await success(session, "task_handoff", {"task_id": "验收"}), completed_handoff)
+                    tiny = await success(session, "task_handoff", {"task_id": "验收", "limit": 1})
+                    self.assertEqual(tiny["integrity"], completed_handoff["integrity"])
+                    self.assertEqual(tiny["omitted_events"], 6)
+                    self.assertEqual(len(tiny["recent_events"]), 1)
                     with self.assertRaises(McpError) as denied:
                         await session.call_tool("task_create", {
                             "task_id": "forbidden", "title": "forbidden", "key": "forbidden",
@@ -194,6 +216,25 @@ class McpServerTests(unittest.TestCase):
                     self.assertEqual(transition_denied.exception.error.code, -32602)
                     self.assertEqual((await success(session, "task_get", {"task_id": "验收"}))["revision"], 7)
             self.assertEqual(self.db.read_bytes(), before)
+            cli = subprocess.run(
+                [sys.executable, "-m", "xuanzhi", "--db", str(self.db), "handoff", "验收", "--format", "json"],
+                cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=15,
+            )
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            self.assertEqual(json.loads(cli.stdout), completed_handoff)
+            self.assertEqual(self.db.read_bytes(), before)
+
+            # Damage an isolated test copy: the protocol must return a domain
+            # error, never a successful-looking packet from a corrupt ledger.
+            with sqlite3.connect(self.db) as conn:
+                conn.execute("UPDATE tasks SET title=? WHERE task_id=?", ("tampered", "验收"))
+            damaged = self.db.read_bytes()
+            async with stdio_client(params()) as (reader, writer):
+                async with ClientSession(reader, writer) as session:
+                    await session.initialize()
+                    failure = await error(session, "task_handoff", {"task_id": "验收"}, "domain")
+                    self.assertNotIn("data", failure.structuredContent)
+            self.assertEqual(self.db.read_bytes(), damaged)
 
         self._run_async(scenario)
 
@@ -239,7 +280,7 @@ class McpServerTests(unittest.TestCase):
                 await send({"jsonrpc": "2.0", "id": 18, "method": "tools/list"})
                 tools = await receive()
                 self.assertEqual(tools["id"], 18)
-                self.assertEqual(len(tools["result"]["tools"]), 6)
+                self.assertEqual(len(tools["result"]["tools"]), 7)
                 await send({"jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": {
                     "name": "task_get", "arguments": {"task_id": "raw"},
                 }})

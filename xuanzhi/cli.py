@@ -31,6 +31,13 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+def _handoff_limit(value: str) -> int:
+    parsed = _positive_int(value)
+    if parsed > 50:
+        raise argparse.ArgumentTypeError("handoff limit must be between 1 and 50")
+    return parsed
+
+
 def _nonblank(value: str) -> str:
     if not value.strip():
         raise argparse.ArgumentTypeError("expected nonempty text")
@@ -94,6 +101,12 @@ def _parser() -> JsonArgumentParser:
         command = commands.add_parser(name, help=description)
         command.add_argument("task_id", type=_nonblank)
 
+    handoff = commands.add_parser("handoff", help="produce a verified single-snapshot task handoff")
+    handoff.add_argument("task_id", type=_nonblank)
+    handoff.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    handoff.add_argument("--limit", type=_handoff_limit, default=8,
+                         help="number of recent events to include (1–50; default 8)")
+
     commands.add_parser("list", help="list tasks and their current state")
     brief = commands.add_parser("brief", help="summarize task progress and actionable attention")
     brief.add_argument("--format", choices=("markdown", "json"), default="markdown")
@@ -151,7 +164,7 @@ def _execute(args: argparse.Namespace) -> Any:
     # the database path during inspection or transition must not create a database.
     if not creates_database and not args.db.is_file():
         raise InputError(f"database does not exist: {args.db}")
-    readonly = args.command in {"get", "events", "list", "verify", "brief", "next"}
+    readonly = args.command in {"get", "events", "list", "verify", "brief", "next", "handoff"}
     with Store(args.db, readonly=readonly) as store:
         if args.command == "create":
             return store.create(args.task_id, args.title, key=args.key)
@@ -171,6 +184,8 @@ def _execute(args: argparse.Namespace) -> Any:
             return build_brief(store)
         if args.command == "verify":
             return store.verify(args.task_id)
+        if args.command == "handoff":
+            return store.handoff(args.task_id, limit=args.limit)
         if args.command == "next":
             from .kernel import choices
             snapshot = store.get(args.task_id)
@@ -193,6 +208,16 @@ def _emit(value: Any, stream: Any) -> None:
         print(json.dumps(value, ensure_ascii=True, allow_nan=False, sort_keys=True, indent=2), file=stream)
 
 
+def _emit_markdown(value: str) -> None:
+    # Markdown is intended for humans and file redirection; emit UTF-8 even
+    # when a legacy system locale does not have Chinese glyph encodings.
+    if hasattr(sys.stdout, "buffer"):
+        sys.stdout.buffer.write(value.encode("utf-8"))
+        sys.stdout.buffer.flush()
+    else:
+        sys.stdout.write(value)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Return 0 for success, 2 for bad input, 3 for domain conflict, 1 for storage errors."""
     try:
@@ -200,7 +225,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = _execute(args)
         if args.command == "brief" and args.format == "markdown":
             from .brief import render_markdown
-            print(render_markdown(result), end="")
+            _emit_markdown(render_markdown(result))
+        elif args.command == "handoff" and args.format == "markdown":
+            from .handoff import render_markdown
+            _emit_markdown(render_markdown(result))
         else:
             _emit(result, sys.stdout)
         return 0

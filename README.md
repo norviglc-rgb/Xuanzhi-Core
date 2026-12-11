@@ -18,6 +18,14 @@ python -m xuanzhi --db demo.sqlite brief
 
 ## 交给另一位协作者
 
+最短的交接入口：
+
+```shell
+python -m xuanzhi --db demo.sqlite handoff demo-review --limit 3
+```
+
+在一个只读快照里回放全部事件和回执，再生成一页交接：当前目标、可选择的下一步、最近发生了什么、校验位点。更早事件只折叠展示，不会跳过核验。程序接手用 `--format json` 或 MCP 的 `task_handoff`。详见[双客户端交接示例](docs/handoff.md)。
+
 ```shell
 python -m xuanzhi --db work.sqlite create release-7 "验证离线安装包" --key release7-create
 python -m xuanzhi --db work.sqlite next release-7
@@ -36,7 +44,7 @@ python -m xuanzhi --db work.sqlite brief --format json
 
 ## 让 Agent 直接接手
 
-可选的本地 [MCP 接入](docs/mcp.md)让支持 stdio 的 Agent 直接查询、交接与推进任务。安装 `python -m pip install ".[mcp]"`，将已安装的 `xuanzhi-mcp` 配成客户端的命令，参数为 `--db` 和账本的绝对路径。默认有 6 个查询工具；加 `--write` 后多出创建、状态迁移两个工具。普通 CLI 仍然无需安装任何第三方运行时。
+可选的本地 [MCP 接入](docs/mcp.md)让支持 stdio 的 Agent 直接查询、交接与推进任务。安装 `python -m pip install ".[mcp]"`，将已安装的 `xuanzhi-mcp` 配成客户端的命令，参数为 `--db` 和账本的绝对路径。默认有 7 个查询工具；加 `--write` 后多出创建、状态迁移两个工具。普通 CLI 仍然无需安装任何第三方运行时。
 
 ## 项目导航
 
