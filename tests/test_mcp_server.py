@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 import importlib.util
 import json
 from pathlib import Path
@@ -66,7 +67,7 @@ class McpServerTests(unittest.TestCase):
         self.assertNotEqual(missing.returncode, 0)
         self.assertFalse(self.db.exists())
         self.assertEqual(missing.stdout, b"")
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("CREATE TABLE unrelated (item TEXT)")
         original = self.db.read_bytes()
         for flags in ((), ("--write",)):
@@ -228,7 +229,7 @@ class McpServerTests(unittest.TestCase):
 
             # Damage an isolated test copy: the protocol must return a domain
             # error, never a successful-looking packet from a corrupt ledger.
-            with sqlite3.connect(self.db) as conn:
+            with closing(sqlite3.connect(self.db)) as conn, conn:
                 conn.execute("UPDATE tasks SET title=? WHERE task_id=?", ("tampered", "验收"))
             damaged = self.db.read_bytes()
             async with stdio_client(params()) as (reader, writer):
