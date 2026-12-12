@@ -29,7 +29,7 @@ xuanzhi --db race.sqlite lease demo-task
 
 ## 从 Agent 操作
 
-只读 MCP 工具 `task_lease` 可看任务是未纳管、当前有人认领、已过期还是已释放；写模式下的 `task_claim`、`task_renew`、`task_release` 才可以修改认领。推进受管理任务时，`task_transition` 使用当前快照的 `expected`，并携带当前 `actor` 与 `fence`。认领代数、任务修订号是两个不同的数。
+只读 MCP 工具 `task_lease` 可看任务是未纳管、当前有人认领、已过期还是已释放；写模式下的 `task_claim`、[`task_claim_next`](queues.md)、`task_renew`、`task_release` 才可以修改认领。推进受管理任务时，`task_transition` 使用当前快照的 `expected`，并携带当前 `actor` 与 `fence`。认领代数、任务修订号是两个不同的数。
 
 v0.3 的已有账本在 v0.4 的只读入口不会为了升级被改写。首次以写方式打开时验证格式并在一个事务内迁移，原任务事件与散列仍可复核。请在重要资料上按自己的备份要求保留旧版副本；已升级的文件不要交给旧版程序写入。
 

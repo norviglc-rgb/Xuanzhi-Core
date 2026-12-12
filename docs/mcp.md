@@ -30,6 +30,8 @@ Windows 的命令通常是虚拟环境中的 `Scripts/xuanzhi-mcp.exe`。进程�
 
 | 工具 | 输入要点 | 返回 |
 |---|---|---|
+| task_queue | stage，可选 offset、limit | [按阶段浏览可领任务](queues.md)，不占用 |
+| task_claim_next | stage、owner、ttl、key | 同一事务选取并认领一项，返回租约回执，仅写模式 |
 | task_list | offset、limit（可选，单页至多 500） | 一页任务、总数、下一页位置 |
 | task_handoff | task_id、可选 limit（1..50） | 一致快照中的已核验交接包，包括完整性锚点、有限尾部和合法后继 |
 | task_lease | task_id | 当前认领状态、持有者、代数、到期时间 |

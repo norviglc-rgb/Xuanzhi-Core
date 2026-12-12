@@ -21,13 +21,14 @@ from typing import Any
 
 from . import __version__
 from .brief import build_brief
-from .kernel import DomainError, Store, choices
+from .kernel import DomainError, Store, choices, QUEUE_STAGES
 
 
 _STR: dict[str, Any] = {"type": "string", "minLength": 1}
 _POS: dict[str, Any] = {"type": "integer", "minimum": 1}
 _TTL = {"type": "integer", "minimum": 1, "maximum": 86400}
 _FENCE = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1}
+_STAGE = {"type": "string", "enum": list(QUEUE_STAGES)}
 _PAGE = {
     "offset": {"type": "integer", "minimum": 0, "maximum": 2**53 - 1, "default": 0},
     "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100},
@@ -118,6 +119,11 @@ def _tool_specs(write: bool) -> list[dict]:
     tools = [
         ("task_list", "List task snapshots in a page (default 100, maximum 500).",
          _input(dict(_PAGE)), _LIST_PAGE, False),
+        ("task_queue", "Preview unclaimed tasks in a stage, oldest update first. Reconcile lists running "
+         "tasks with expired/released leases for investigation, NEVER for blind re-execution.",
+         _input({"stage": _STAGE, **_PAGE}, ("stage",)),
+         {**_LIST_PAGE, "properties": {**_LIST_PAGE["properties"], "items": {
+             "type": "array", "items": _input({"task": _TASK, "lease": _LEASE}, ("task", "lease"))}}}, False),
         ("task_get", "Get the current state and revision of one task.",
          _input({"task_id": _STR}, ("task_id",)), _TASK, False),
         ("task_events", "Read a task's ordered event history, including evidence references and hashes.",
@@ -149,6 +155,11 @@ def _tool_specs(write: bool) -> list[dict]:
             ("task_create", "Create one task at revision 1. Reuse the same key for an identical retry.",
              _input({"task_id": _STR, "title": _STR, "key": _STR}, ("task_id", "title", "key")),
              _TASK, True),
+            ("task_claim_next", "Atomically claim one available task in this stage without advancing it. "
+             "On retry the receipt is historical: confirm task_handoff before acting. Reconcile means "
+             "inspect external outcomes, not retry them. An empty stage returns a domain error.",
+             _input({"stage": _STAGE, "owner": _STR, "ttl": _TTL, "key": _STR},
+                    ("stage", "owner", "ttl", "key")), _LEASE, True),
             ("task_claim", "Acquire a vacant, expired or released task lease, with a fresh command key. "
              "Returns a historical receipt on retry, never reactivates the old lease. Check task_lease "
              "for present authority; the lease controls ledger transitions only, not external actions.",
@@ -211,6 +222,10 @@ def _execute(store: Store, name: str, a: dict) -> Any:
         return build_brief(store)
     if name == "task_lease":
         return store.lease(a["task_id"])
+    if name == "task_queue":
+        return store.queue(a["stage"], **_page_arguments(a))
+    if name == "task_claim_next":
+        return store.claim_next(a["stage"], a["owner"], ttl=a["ttl"], key=a["key"])
     if name == "task_claim":
         return store.claim(a["task_id"], a["owner"], ttl=a["ttl"], key=a["key"])
     if name == "task_renew":
@@ -278,6 +293,8 @@ def _build_server(store: Store, *, write: bool):
         # exact JSON-decoded integers for SQLite count/offset/revision parameters.
         exact_integer_fields = {
             "task_list": ("offset", "limit"),
+            "task_queue": ("offset", "limit"),
+            "task_claim_next": ("ttl",),
             "task_events": ("offset", "limit"),
             "task_handoff": ("limit",),
             "task_transition": ("expected", "fence"),

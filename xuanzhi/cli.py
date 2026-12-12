@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from .kernel import DomainError, Store
+from .kernel import DomainError, Store, QUEUE_STAGES
 
 
 class InputError(ValueError):
@@ -132,6 +132,16 @@ def _parser() -> JsonArgumentParser:
         if name in {"renew", "release"}:
             command.add_argument("--fence", required=True, type=_fence, help="current lease generation")
 
+    queue = commands.add_parser("queue", help="page through available tasks in one stage (does not reserve work)")
+    queue.add_argument("stage", choices=tuple(QUEUE_STAGES))
+    queue.add_argument("--offset", type=int, default=0)
+    queue.add_argument("--limit", type=_positive_int, default=100)
+    claim_next = commands.add_parser("claim-next", help="atomically claim the oldest available task in this stage")
+    claim_next.add_argument("stage", choices=tuple(QUEUE_STAGES))
+    claim_next.add_argument("owner", type=_nonblank)
+    claim_next.add_argument("--ttl", required=True, type=_lease_ttl)
+    claim_next.add_argument("--key", required=True, type=_nonblank, help="stable key for this selection attempt")
+
     handoff = commands.add_parser("handoff", help="produce a verified single-snapshot task handoff")
     handoff.add_argument("task_id", type=_nonblank)
     handoff.add_argument("--format", choices=("markdown", "json"), default="markdown")
@@ -221,7 +231,7 @@ def _execute(args: argparse.Namespace) -> Any:
     if args.command == "recover-task":
         from .recovery import recover_task
         return recover_task(args.db, args.target, args.task_id, new_task_id=args.new_task_id, key=args.key)
-    readonly = args.command in {"get", "events", "list", "verify", "brief", "next", "handoff", "lease"}
+    readonly = args.command in {"get", "events", "list", "verify", "brief", "next", "handoff", "lease", "queue"}
     with Store(args.db, readonly=readonly) as store:
         if args.command == "create":
             return store.create(args.task_id, args.title, key=args.key)
@@ -232,6 +242,10 @@ def _execute(args: argparse.Namespace) -> Any:
             )
         if args.command == "lease":
             return store.lease(args.task_id)
+        if args.command == "queue":
+            return store.queue(args.stage, offset=args.offset, limit=args.limit)
+        if args.command == "claim-next":
+            return store.claim_next(args.stage, args.owner, ttl=args.ttl, key=args.key)
         if args.command == "claim":
             return store.claim(args.task_id, args.owner, ttl=args.ttl, key=args.key)
         if args.command == "renew":

@@ -42,9 +42,22 @@ async def smoke(cli_path, mcp_path, db):
                                              "expected":1, "actor":"reviewer",
                                              "fence":lease["fence"],"key":"move"})
             receipt = await invoke("task_handoff", {"task_id":"install-check","limit":1})
-    human = json.loads(cli(cli_path, db, "handoff", "install-check", "--limit", "1", "--format", "json"))
-    assert receipt == human
-    assert human["integrity"]["event_count"] == 2 and human["task"]["state"] == "intake"
+            human = json.loads(cli(cli_path, db, "handoff", "install-check", "--limit", "1", "--format", "json"))
+            assert receipt == human
+            assert human["integrity"]["event_count"] == 2 and human["task"]["state"] == "intake"
+            # Cross-client queue: CLI sees the task, an MCP worker takes
+            # it, and replaying the same key still returns the first receipt.
+            release = await invoke("task_release", {"task_id": "install-check", "owner": "reviewer",
+                                                    "fence": lease["fence"], "key": "release"})
+            page = json.loads(cli(cli_path, db, "queue", "intake"))
+            assert page["total"] == 1 and page["items"][0]["lease"] == release
+            assert await invoke("task_queue", {"stage": "intake"}) == page
+            claim = {"stage": "intake", "owner": "relay", "ttl": 60, "key": "take"}
+            held = await invoke("task_claim_next", claim)
+            assert held["task_id"] == "install-check" and held["fence"] == lease["fence"] + 1
+            assert json.loads(cli(cli_path, db, "claim-next", "intake", "relay", "--ttl", "60",
+                                  "--key", "take")) == held
+            assert (await invoke("task_queue", {"stage": "intake"}))["total"] == 0
 
     # Exercise actual platform filesystem primitives, including Windows and
     # macOS no-clobber publication and opening a new recovered ledger.
