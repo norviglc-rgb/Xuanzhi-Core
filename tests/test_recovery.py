@@ -2,6 +2,7 @@
 import hashlib
 import os
 from pathlib import Path
+from contextlib import closing
 import sqlite3
 import stat
 import tempfile
@@ -40,7 +41,7 @@ class RecoveryTest(unittest.TestCase):
                 "revision": 1, "head_hash": self._task_head("another"), "managed": False},
                 {"task_id": "原任务", "title": "中文任务", "state": "intake", "revision": 2,
                  "head_hash": self.original["integrity"]["head_hash"], "managed": True}]})
-        with sqlite3.connect(self.copy) as raw:
+        with closing(sqlite3.connect(self.copy)) as raw, raw:
             self.assertEqual(raw.execute("PRAGMA application_id").fetchone()[0], _BACKUP_APPLICATION_ID)
             self.assertEqual(raw.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
             self.assertEqual(raw.execute("SELECT owner,fence FROM task_leases").fetchone(), ("old-owner", 1))
@@ -58,14 +59,23 @@ class RecoveryTest(unittest.TestCase):
         with Store(self.live, readonly=True) as store:
             return store.handoff(task_id)["integrity"]["head_hash"]
 
-    def test_backup_no_overwrite_existing_symlink_sidecars_or_alias(self):
-        for target in (self.live, self.root / "occupied", self.root / "symlink", self.root / "dangling"):
-            if target.name == "occupied":
-                target.write_bytes(b"preserve me")
-            elif target.name == "symlink":
-                target.symlink_to(self.live)
-            elif target.name == "dangling":
-                target.symlink_to(self.root / "nonexistent")
+    def test_backup_refuses_live_and_dangling_symlinks(self):
+        for name, dest in (("symlink", self.live), ("dangling", self.root / "nonexistent")):
+            target = self.root / name
+            try:
+                target.symlink_to(dest)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 1314:
+                    raise
+                self.skipTest("Windows account lacks the Create symbolic links privilege")
+            with self.assertRaises(DomainError):
+                backup(self.live, target)
+            self.assertTrue(target.is_symlink())
+        self.assertFalse((self.root / "nonexistent").exists())
+
+    def test_backup_no_overwrite_existing_sidecars_or_alias(self):
+        (self.root / "occupied").write_bytes(b"preserve me")
+        for target in (self.live, self.root / "occupied"):
             with self.assertRaises(DomainError):
                 backup(self.live, target)
         self.assertEqual((self.root / "occupied").read_bytes(), b"preserve me")
@@ -140,17 +150,17 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(inspect_backup(self.copy)["task_count"], 2)
 
     def test_corrupt_source_or_sealed_copy_is_never_published_or_imported(self):
-        with sqlite3.connect(self.live) as raw:
+        with closing(sqlite3.connect(self.live)) as raw, raw:
             original = raw.execute("SELECT body FROM events WHERE command_key='original-create'").fetchone()[0]
             raw.execute("UPDATE events SET body='broken' WHERE command_key='original-create'")
         with self.assertRaises(DomainError):
             backup(self.live, self.copy)
         self.assertFalse(self.copy.exists())
         self.assertEqual(list(self.root.glob(".xuanzhi-backup-*")), [])
-        with sqlite3.connect(self.live) as raw:
+        with closing(sqlite3.connect(self.live)) as raw, raw:
             raw.execute("UPDATE events SET body=? WHERE command_key='original-create'", (original,))
         backup(self.live, self.copy)
-        with sqlite3.connect(self.copy) as raw:
+        with closing(sqlite3.connect(self.copy)) as raw, raw:
             raw.execute("UPDATE receipts SET response='broken' WHERE command_key='original-create'")
         previous = self.copy.read_bytes()
         with self.assertRaises(DomainError):
@@ -161,18 +171,18 @@ class RecoveryTest(unittest.TestCase):
         self.assertFalse(self.target.exists())
 
     def test_missing_lease_projection_with_surviving_history_is_rejected(self):
-        with sqlite3.connect(self.live) as raw:
+        with closing(sqlite3.connect(self.live)) as raw, raw:
             raw.execute("DELETE FROM task_leases WHERE task_id='原任务'")
             self.assertEqual(raw.execute("SELECT COUNT(*) FROM lease_receipts WHERE task_id='原任务'").fetchone()[0], 1)
         with self.assertRaises(DomainError):
             backup(self.live, self.copy)
         self.assertFalse(self.copy.exists())
         # Also reject a previously sealed backup altered the same way.
-        with sqlite3.connect(self.live) as raw:
+        with closing(sqlite3.connect(self.live)) as raw, raw:
             raw.execute("INSERT INTO task_leases VALUES (?,?,?,?,?)", ("原任务", "old-owner", 1,
                         self.original["lease"]["expires_at_ms"], 0))
         backup(self.live, self.copy)
-        with sqlite3.connect(self.copy) as raw:
+        with closing(sqlite3.connect(self.copy)) as raw, raw:
             raw.execute("DELETE FROM task_leases WHERE task_id='原任务'")
         with self.assertRaises(DomainError):
             inspect_backup(self.copy)
@@ -259,7 +269,7 @@ class RecoveryTest(unittest.TestCase):
         prior = self.root / "v1.sqlite"
         with Store(prior) as store:
             store.create("legacy", "旧账本", key="old")
-        with sqlite3.connect(prior) as raw:
+        with closing(sqlite3.connect(prior)) as raw, raw:
             raw.execute("DROP TABLE quota_denials")
             raw.execute("DROP TABLE lease_receipts")
             raw.execute("DROP TABLE task_leases")
@@ -271,7 +281,7 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(inspect_backup(self.copy)["managed_count"],0)
         result = recover_task(self.copy,self.target,"legacy",new_task_id="recovered:legacy",key="legacy-recovery")
         self.assertEqual(result["lease"]["state"],"unmanaged")
-        with sqlite3.connect(self.target) as raw:
+        with closing(sqlite3.connect(self.target)) as raw, raw:
             self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0],3)
 
 

@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+from contextlib import closing
 import sqlite3
 import subprocess
 import sys
@@ -115,7 +116,7 @@ class QueueTest(unittest.TestCase):
         for offset, limit in ((True, 1), (-1, 1), (0, 1.0), (0, 501)):
             with self.assertRaises(DomainError):
                 self.store.queue("intake", offset=offset, limit=limit)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE tasks SET title='changed'")
         with self.assertRaisesRegex(DomainError, "projection"):
             self.store.claim_next("intake", "worker", ttl=5, key="take")

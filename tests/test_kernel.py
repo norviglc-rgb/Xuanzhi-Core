@@ -1,8 +1,10 @@
 """Kernel contract, SQLite persistence, rollback and concurrency tests."""
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import re
+from contextlib import closing
 import sqlite3
 import threading
 import tempfile
@@ -159,14 +161,14 @@ class StoreTest(unittest.TestCase):
 
     def test_atomic_rollback_of_event_insert_failure(self):
         created = self.create()
-        with sqlite3.connect(self.path) as direct:
+        with closing(sqlite3.connect(self.path)) as direct, direct:
             direct.execute("""CREATE TRIGGER reject_event BEFORE INSERT ON events
                             BEGIN SELECT RAISE(ABORT, 'injected failure'); END""")
         with self.assertRaises(sqlite3.IntegrityError):
             self.store.transition("T-1", "intake", expected=1, key="retry")
         self.assertEqual(self.store.get("T-1"), created)
         self.assertEqual(len(self.store.events("T-1")), 1)
-        with sqlite3.connect(self.path) as direct:
+        with closing(sqlite3.connect(self.path)) as direct, direct:
             direct.execute("DROP TRIGGER reject_event")
             self.assertEqual(direct.execute("SELECT COUNT(*) FROM receipts").fetchone(), (1,))
         self.assertEqual(self.store.transition("T-1", "intake", expected=1, key="retry")["revision"], 2)
@@ -174,17 +176,17 @@ class StoreTest(unittest.TestCase):
     def test_verify_detects_corrupt_projection_chain_and_receipt(self):
         self.create()
         self.store.transition("T-1", "intake", expected=1, key="s")
-        with sqlite3.connect(self.path) as direct:
+        with closing(sqlite3.connect(self.path)) as direct, direct:
             direct.execute("UPDATE tasks SET state='archived' WHERE task_id='T-1'")
         with self.assertRaises(DomainError):
             self.store.verify("T-1")
-        with sqlite3.connect(self.path) as direct:
+        with closing(sqlite3.connect(self.path)) as direct, direct:
             direct.execute("UPDATE tasks SET state='intake' WHERE task_id='T-1'")
             original_body = direct.execute("SELECT body FROM events WHERE command_key='s'").fetchone()[0]
             direct.execute("UPDATE events SET body='{}' WHERE command_key='s'")
         with self.assertRaises(DomainError):
             self.store.verify("T-1")
-        with sqlite3.connect(self.path) as direct:
+        with closing(sqlite3.connect(self.path)) as direct, direct:
             direct.execute("UPDATE events SET body=? WHERE command_key='s'", (original_body,))
             direct.execute("UPDATE receipts SET response='{}' WHERE command_key='s'")
         with self.assertRaises(DomainError):
@@ -199,8 +201,8 @@ class StoreTest(unittest.TestCase):
             with self.assertRaises(DomainError):
                 readonly.transition("T-1", "intake", expected=1, key="x")
         self.assertEqual(self.path.read_bytes(), original)
-        other = self.path.with_name("other?not-our-ledger.sqlite")
-        with sqlite3.connect(other) as direct:
+        other = self.path.with_name("other%3Fnot-our-ledger.sqlite" if os.name == "nt" else "other?not-our-ledger.sqlite")
+        with closing(sqlite3.connect(other)) as direct, direct:
             direct.execute("CREATE TABLE sample (n INT)")
         unrelated_bytes = other.read_bytes()
         with self.assertRaises(DomainError):
@@ -213,7 +215,7 @@ class StoreTest(unittest.TestCase):
 
     def test_foreign_or_future_database_is_not_changed(self):
         foreign = self.path.with_name("foreign.sqlite")
-        with sqlite3.connect(foreign) as direct:
+        with closing(sqlite3.connect(foreign)) as direct, direct:
             direct.execute("CREATE TABLE external (n INT)")
             direct.execute("INSERT INTO external VALUES (7)")
         for readonly in (False, True):
@@ -221,7 +223,7 @@ class StoreTest(unittest.TestCase):
             with self.assertRaises(DomainError):
                 Store(foreign, readonly=readonly)
             self.assertEqual(foreign.read_bytes(), before)
-        with sqlite3.connect(self.path) as direct:
+        with closing(sqlite3.connect(self.path)) as direct, direct:
             direct.execute("PRAGMA user_version = 42")
         before = self.path.read_bytes()
         for readonly in (False, True):
@@ -244,7 +246,7 @@ class StoreTest(unittest.TestCase):
         for defect, (old, new) in alterations.items():
             with self.subTest(defect=defect):
                 path = self.path.with_name(f"defect-{defect}.sqlite")
-                with sqlite3.connect(path) as direct:
+                with closing(sqlite3.connect(path)) as direct, direct:
                     direct.executescript(_SCHEMA.replace(old, new))
                     if defect == "partial-unique":
                         direct.execute("CREATE UNIQUE INDEX partial_cmd ON events(command_key) WHERE revision > 1")
@@ -262,12 +264,12 @@ class StoreTest(unittest.TestCase):
     def test_malformed_event_receipt_all_read_paths_raise_domain_error(self):
         self.create()
         self.store.transition("T-1", "intake", expected=1, key="s")
-        with sqlite3.connect(self.path) as direct:
+        with closing(sqlite3.connect(self.path)) as direct, direct:
             old_body = direct.execute("SELECT body FROM events WHERE command_key='s'").fetchone()[0]
             old_receipt = direct.execute("SELECT response FROM receipts WHERE command_key='s'").fetchone()[0]
         for malformed in ("not json", "[]", "{}", "{\"a\":1,\"a\":2}", "{\"a\":NaN}", "9" * 10000):
             with self.subTest(location="receipt", malformed=malformed[:20]):
-                with sqlite3.connect(self.path) as direct:
+                with closing(sqlite3.connect(self.path)) as direct, direct:
                     direct.execute("UPDATE receipts SET response=? WHERE command_key='s'", (malformed,))
                 with self.assertRaises(DomainError):
                     self.store.transition("T-1", "intake", expected=1, key="s")
@@ -275,19 +277,21 @@ class StoreTest(unittest.TestCase):
                     self.store.verify("T-1")
                 self.assertEqual(self.store.get("T-1")["revision"], 2)
             with self.subTest(location="event", malformed=malformed[:20]):
-                with sqlite3.connect(self.path) as direct:
+                with closing(sqlite3.connect(self.path)) as direct, direct:
                     direct.execute("UPDATE receipts SET response=? WHERE command_key='s'", (old_receipt,))
                     direct.execute("UPDATE events SET body=? WHERE command_key='s'", (malformed,))
                 for operation in (lambda: self.store.events("T-1"), lambda: self.store.verify("T-1"),
                                   lambda: self.store.transition("T-1", "intake", expected=1, key="s")):
                     with self.assertRaises(DomainError):
                         operation()
-                with sqlite3.connect(self.path) as direct:
+                with closing(sqlite3.connect(self.path)) as direct, direct:
                     direct.execute("UPDATE events SET body=? WHERE command_key='s'", (old_body,))
         self.assertTrue(self.store.verify("T-1")["ok"])
 
     def test_concurrent_initialization_and_uri_path(self):
-        path = self.path.with_name("path#with?delimiters.sqlite")
+        # '?' is illegal on Windows. Use a literal percent escape plus '#'
+        # there, still checking correct URI encoding and decoding.
+        path = self.path.with_name("path#with%3Fdelimiters.sqlite" if os.name == "nt" else "path#with?delimiters.sqlite")
         barrier = threading.Barrier(4)
         def open_ledger(i):
             barrier.wait(10)
@@ -342,7 +346,7 @@ class StoreTest(unittest.TestCase):
 
     def test_pages_read_only_selected_rows_and_validate_json(self):
         self.to_running()
-        with sqlite3.connect(self.path) as direct:
+        with closing(sqlite3.connect(self.path)) as direct, direct:
             direct.execute("UPDATE events SET body='invalid JSON' WHERE task_id='T-1' AND revision=5")
         with Store(self.path, readonly=True) as other:
             first = other.events_page("T-1",limit=2)
@@ -436,13 +440,13 @@ class StoreTest(unittest.TestCase):
         with Store(self.path, readonly=True) as other:
             self.assertEqual(other.handoff("T-1", limit=1)["integrity"]["event_count"], 5)
         self.assertEqual(self.path.read_bytes(), original_bytes)
-        with sqlite3.connect(self.path) as direct:
+        with closing(sqlite3.connect(self.path)) as direct, direct:
             original = direct.execute("SELECT response FROM receipts WHERE command_key='c'").fetchone()[0]
             direct.execute("UPDATE receipts SET response='garbage' WHERE command_key='c'")
         with Store(self.path, readonly=True) as other:
             with self.assertRaises(DomainError):
                 other.handoff("T-1", limit=1)
-        with sqlite3.connect(self.path) as direct:
+        with closing(sqlite3.connect(self.path)) as direct, direct:
             direct.execute("UPDATE receipts SET response=? WHERE command_key='c'", (original,))
             direct.execute("UPDATE events SET hash='invalid' WHERE command_key='c'")
         with self.assertRaises(DomainError):

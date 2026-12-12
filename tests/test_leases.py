@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+from contextlib import closing
 import sqlite3
 import subprocess
 import sys
@@ -140,22 +141,22 @@ class LeaseTest(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), bytes_before)
 
     def test_atomic_lease_rollback_and_corruption_fail_closed(self):
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute("""CREATE TRIGGER reject_lease BEFORE INSERT ON lease_receipts
                 BEGIN SELECT RAISE(ABORT,'injected'); END""")
         with self.assertRaises(sqlite3.IntegrityError):
             self.store.claim("T", "a", ttl=1, key="retry")
         self.assertEqual(self.store.lease("T")["state"], "unmanaged")
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute("DROP TRIGGER reject_lease")
         a = self.store.claim("T", "a", ttl=1, key="retry")
         self.assertEqual(a['fence'], 1)
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute("UPDATE lease_receipts SET response='malformed' WHERE command_key='retry'")
         with self.assertRaises(DomainError):
             self.store.claim("T", "a", ttl=1, key="retry")
         self.assertEqual(self.store.lease("T"), a)
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute("DELETE FROM task_leases WHERE task_id='T'")
         with self.assertRaises(DomainError):
             self.store.lease("T")
@@ -171,7 +172,7 @@ class LeaseTest(unittest.TestCase):
             prior_task = store.get("T")
         # Produce exactly the original pre-lease schema and historical records,
         # then read it with the current client before migrating.
-        with sqlite3.connect(old) as conn:
+        with closing(sqlite3.connect(old)) as conn, conn:
             conn.execute("DROP TABLE quota_denials")
             conn.execute("DROP TABLE lease_receipts")
             conn.execute("DROP TABLE task_leases")
@@ -202,12 +203,12 @@ class LeaseTest(unittest.TestCase):
                 self.assertEqual(upgraded.events("T")[:2], prior_events)
                 self.assertTrue(upgraded.verify("T")["ok"])
                 self.assertEqual(original_reader.lease("T"), a)
-        with sqlite3.connect(old) as conn:
+        with closing(sqlite3.connect(old)) as conn, conn:
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
 
     def test_invalid_v1_not_adopted_and_failed_migration_rolls_back(self):
         malformed = self.path.with_name("bad-v1.sqlite")
-        with sqlite3.connect(malformed) as conn:
+        with closing(sqlite3.connect(malformed)) as conn, conn:
             conn.executescript(_SCHEMA_V1.replace("title TEXT NOT NULL", "title TEXT"))
             conn.execute(f"PRAGMA application_id={_APPLICATION_ID}")
             conn.execute("PRAGMA user_version=1")
@@ -217,7 +218,7 @@ class LeaseTest(unittest.TestCase):
                 Store(malformed, readonly=readonly)
             self.assertEqual(malformed.read_bytes(), before)
         original = self.path.with_name("valid-v1.sqlite")
-        with sqlite3.connect(original) as conn:
+        with closing(sqlite3.connect(original)) as conn, conn:
             conn.executescript(_SCHEMA_V1)
             conn.execute(f"PRAGMA application_id={_APPLICATION_ID}")
             conn.execute("PRAGMA user_version=1")
@@ -229,7 +230,7 @@ class LeaseTest(unittest.TestCase):
         with patch.object(Store, "_require_schema", fail_after_ddl):
             with self.assertRaises(DomainError):
                 Store(original)
-        with sqlite3.connect(original) as conn:
+        with closing(sqlite3.connect(original)) as conn, conn:
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 1)
             names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertEqual(names, {"tasks", "events", "receipts"})

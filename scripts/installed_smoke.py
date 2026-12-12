@@ -99,6 +99,32 @@ async def smoke(cli_path, mcp_path, db):
     assert json.loads(cli(cli_path, frozen, *operation)) == result
     assert json.loads(cli(cli_path, recovered, "verify", "fresh-install-check"))["ok"]
 
+
+def check_failed_snapshot_cleanup(root):
+    """A failing verification must not strand a private copy, even on Windows."""
+    from contextlib import closing
+    import sqlite3
+    from xuanzhi.kernel import DomainError, Store
+    from xuanzhi.recovery import backup
+
+    source, target = root / "broken.sqlite", root / "rejected.backup"
+    with Store(source) as ledger:
+        ledger.create("a", "first", key="a1")
+        ledger.transition("a", "intake", expected=1, key="a2")
+        ledger.create("b", "second", key="b1")
+    with closing(sqlite3.connect(source)) as conn, conn:
+        changed = conn.execute("UPDATE events SET body='invalid' WHERE command_key='a1'").rowcount
+        assert changed == 1
+    try:
+        backup(source, target)
+    except DomainError:
+        # Check while the traceback still holds references to the replay stack.
+        assert not target.exists()
+        assert not list(root.glob(".xuanzhi-backup-*"))
+    else:
+        raise AssertionError("a corrupt snapshot was accepted")
+
+
 if __name__ == "__main__":
     from xuanzhi import __version__
     assert version("xuanzhi-core") == __version__
@@ -108,6 +134,7 @@ if __name__ == "__main__":
         previous = os.getcwd()
         try:
             os.chdir(temp)
+            check_failed_snapshot_cleanup(Path(temp))
             asyncio.run(asyncio.wait_for(smoke(*commands, Path(temp) / "玄织 smoke.sqlite"), timeout=75))
         finally:
             os.chdir(previous)  # Windows cannot remove the process's current directory.
