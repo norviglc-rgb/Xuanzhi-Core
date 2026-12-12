@@ -7,6 +7,7 @@ receipts, task identity, state transitions or lease authority.
 """
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import os
 from pathlib import Path
@@ -103,24 +104,25 @@ def _inspect_open(store: Store, db: sqlite3.Connection) -> dict[str, Any]:
 
     tasks = []
     event_count = managed_count = 0
-    for current in db.execute("SELECT * FROM tasks ORDER BY task_id"):
-        task = store._public(current)
-        integrity, _ = store._replay(db, task, current["last_hash"])
-        event_count += integrity["event_count"]
-        managed = False
-        if version >= 2:
-            row = store._lease_projection(db, task["task_id"])
-            if row is not None:
-                managed = True
-                managed_count += 1
-                # Historical leases are not authority. Validate the durable
-                # row and historical receipt shape/owner/fence consistency.
-                # Requests were not retained in v2, so do not claim their hashes
-                # can be independently recalculated from the receipt alone.
-                view = store._lease_view(row, 0)
-                _inspect_lease_receipts(db, view)
-        tasks.append(dict(task_id=task["task_id"], title=task["title"], state=task["state"],
-                          revision=task["revision"], head_hash=integrity["head_hash"], managed=managed))
+    with closing(db.execute("SELECT * FROM tasks ORDER BY task_id")) as rows:
+        for current in rows:
+            task = store._public(current)
+            integrity, _ = store._replay(db, task, current["last_hash"])
+            event_count += integrity["event_count"]
+            managed = False
+            if version >= 2:
+                row = store._lease_projection(db, task["task_id"])
+                if row is not None:
+                    managed = True
+                    managed_count += 1
+                    # Historical leases are not authority. Validate the durable
+                    # row and historical receipt shape/owner/fence consistency.
+                    # Requests were not retained in v2, so do not claim their hashes
+                    # can be independently recalculated from the receipt alone.
+                    view = store._lease_view(row, 0)
+                    _inspect_lease_receipts(db, view)
+            tasks.append(dict(task_id=task["task_id"], title=task["title"], state=task["state"],
+                              revision=task["revision"], head_hash=integrity["head_hash"], managed=managed))
     # Count catches unreachable rows even if unexpected old tooling allowed NULL
     # foreign identifiers. _require_schema rejects legacy NULL primary IDs.
     if db.execute("SELECT COUNT(*) FROM events").fetchone()[0] != event_count:
@@ -167,29 +169,30 @@ def _inspect_lease_receipts(db: sqlite3.Connection, current: dict[str, Any]) -> 
     released: set[int] = set()
     active: set[int] = set()
     matches_current = False
-    for row in db.execute("SELECT request_hash,response FROM lease_receipts WHERE task_id=?", (task_id,)):
-        request_hash = row["request_hash"]
-        if not isinstance(request_hash, str) or not _SHA.fullmatch(request_hash):
-            raise DomainError("invalid lease receipt request hash")
-        historical = _stored_lease(row["response"])
-        fence = historical["fence"]
-        if historical["task_id"] != task_id or fence > highest:
-            raise DomainError("lease receipt disagrees with task projection")
-        owner = owners.setdefault(fence, historical["owner"])
-        if owner != historical["owner"]:
-            raise DomainError("one lease fence has inconsistent historical owners")
-        if historical["state"] == "released":
-            if fence in released:
-                raise DomainError("one lease fence has multiple release receipts")
-            released.add(fence)
-        else:
-            active.add(fence)
-        if fence == highest:
-            if (historical["owner"] != current["owner"]
-                    or historical["expires_at_ms"] > current["expires_at_ms"]):
-                raise DomainError("current lease projection disagrees with historical receipt")
-            if historical == current:
-                matches_current = True
+    with closing(db.execute("SELECT request_hash,response FROM lease_receipts WHERE task_id=?", (task_id,))) as rows:
+        for row in rows:
+            request_hash = row["request_hash"]
+            if not isinstance(request_hash, str) or not _SHA.fullmatch(request_hash):
+                raise DomainError("invalid lease receipt request hash")
+            historical = _stored_lease(row["response"])
+            fence = historical["fence"]
+            if historical["task_id"] != task_id or fence > highest:
+                raise DomainError("lease receipt disagrees with task projection")
+            owner = owners.setdefault(fence, historical["owner"])
+            if owner != historical["owner"]:
+                raise DomainError("one lease fence has inconsistent historical owners")
+            if historical["state"] == "released":
+                if fence in released:
+                    raise DomainError("one lease fence has multiple release receipts")
+                released.add(fence)
+            else:
+                active.add(fence)
+            if fence == highest:
+                if (historical["owner"] != current["owner"]
+                        or historical["expires_at_ms"] > current["expires_at_ms"]):
+                    raise DomainError("current lease projection disagrees with historical receipt")
+                if historical == current:
+                    matches_current = True
     # Fences are positive, bounded by highest and exactly contiguous when count
     # equals highest. Avoid materializing range(highest) from stored metadata.
     if (len(owners) != highest or len(active) != highest or not matches_current

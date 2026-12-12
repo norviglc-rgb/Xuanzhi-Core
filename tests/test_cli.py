@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from contextlib import closing
 import sqlite3
 import subprocess
 import sys
@@ -124,7 +125,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(rendered.stderr, "")
 
     def test_read_commands_do_not_modify_unrelated_existing_database(self):
-        with sqlite3.connect(self.db) as connection:
+        with closing(sqlite3.connect(self.db)) as connection, connection:
             connection.execute("CREATE TABLE unrelated (item TEXT)")
             connection.execute("INSERT INTO unrelated VALUES ('data')")
         original = self.db.read_bytes()
@@ -165,7 +166,7 @@ class CliTests(unittest.TestCase):
 
     def test_handoff_on_damaged_ledger_fails_instead_of_rendering(self):
         self.read("create", "damaged", "original", "--key", "damage:create")
-        with sqlite3.connect(self.db) as connection:
+        with closing(sqlite3.connect(self.db)) as connection, connection:
             connection.execute("UPDATE tasks SET title='inconsistent projection' WHERE task_id='damaged'")
         original = self.db.read_bytes()
         self.error("handoff", "damaged")
@@ -350,7 +351,7 @@ class CliTests(unittest.TestCase):
         self.read("create", "damaged-source", "original title", "--key", "corrupt:create")
         frozen = self.db.with_name("valid-backup.db")
         self.read("backup", str(frozen))
-        with sqlite3.connect(frozen) as connection:
+        with closing(sqlite3.connect(frozen)) as connection, connection:
             connection.execute("UPDATE tasks SET title='corrupt snapshot' WHERE task_id='damaged-source'")
         corrupted = frozen.read_bytes()
         target = self.db.with_name("should-not-be-created.db")
@@ -360,7 +361,7 @@ class CliTests(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertEqual(frozen.read_bytes(), corrupted)
 
-        with sqlite3.connect(self.db) as connection:
+        with closing(sqlite3.connect(self.db)) as connection, connection:
             connection.execute("UPDATE tasks SET title='corrupt live projection' WHERE task_id='damaged-source'")
         damaged_source = self.db.read_bytes()
         self.error("backup", str(target))

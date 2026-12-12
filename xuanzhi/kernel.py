@@ -8,7 +8,7 @@ of external decisions and supplies a reference to them, not credentials.
 from __future__ import annotations
 
 from collections import deque
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -1044,28 +1044,31 @@ class Store:
         prev_hash = None
         before: dict[str, Any] | None = None
         count = 0
-        for count, row in enumerate(rows, 1):
-            body = _event_body(row)
-            if body["revision"] != count or body["prev_hash"] != prev_hash:
-                raise DomainError(f"invalid event chain at revision {count}")
-            if before is None:
-                if (body["state"] != "created" or body["from_state"] is not None
-                        or body["evidence"] or body["actor"] != "local"):
-                    raise DomainError("invalid creation event")
-                created_at = body["at"]
-            else:
-                if body["from_state"] != before["state"] or body["title"] != before["title"]:
-                    raise DomainError(f"invalid replay at revision {count}")
-                _guard(body["from_state"], body["state"], body["evidence"])
-                created_at = before["created_at"]
-            before = dict(task_id=task_id, title=body["title"], revision=count,
-                          state=body["state"], created_at=created_at, updated_at=body["at"])
-            if (row["receipt_request_hash"] != _digest(_event_request(body))
-                    or _stored_snapshot(row["receipt_response"]) != before):
-                raise DomainError(f"invalid command receipt at revision {count}")
-            prev_hash = row["hash"]
-            if limit:
-                recent.append(dict(body, hash=prev_hash))
+        # Do not leave a streaming statement open in an exception traceback.
+        # Windows cannot unlink a failed backup until its last reader closes.
+        with closing(rows):
+            for count, row in enumerate(rows, 1):
+                body = _event_body(row)
+                if body["revision"] != count or body["prev_hash"] != prev_hash:
+                    raise DomainError(f"invalid event chain at revision {count}")
+                if before is None:
+                    if (body["state"] != "created" or body["from_state"] is not None
+                            or body["evidence"] or body["actor"] != "local"):
+                        raise DomainError("invalid creation event")
+                    created_at = body["at"]
+                else:
+                    if body["from_state"] != before["state"] or body["title"] != before["title"]:
+                        raise DomainError(f"invalid replay at revision {count}")
+                    _guard(body["from_state"], body["state"], body["evidence"])
+                    created_at = before["created_at"]
+                before = dict(task_id=task_id, title=body["title"], revision=count,
+                              state=body["state"], created_at=created_at, updated_at=body["at"])
+                if (row["receipt_request_hash"] != _digest(_event_request(body))
+                        or _stored_snapshot(row["receipt_response"]) != before):
+                    raise DomainError(f"invalid command receipt at revision {count}")
+                prev_hash = row["hash"]
+                if limit:
+                    recent.append(dict(body, hash=prev_hash))
         if before != task or prev_hash != head_hash:
             raise DomainError("task projection differs from event history")
         return dict(ok=True, revision=task["revision"], event_count=count,

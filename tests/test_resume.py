@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+from contextlib import closing
 import sqlite3
 import subprocess
 import sys
@@ -121,7 +122,7 @@ class ResumeTest(unittest.TestCase):
 
     def test_no_orphan_lease_if_transition_fails(self):
         self.park()
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("CREATE TRIGGER refuse BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'test'); END")
         with self.assertRaises(sqlite3.IntegrityError):
             self.resume()
@@ -131,7 +132,7 @@ class ResumeTest(unittest.TestCase):
     def test_after_corruption_no_lease_is_issued(self):
         self.park()
         signal = self.signal()
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE tasks SET title='modified'")
         with self.assertRaises(DomainError):
             self.resume(signal)
@@ -176,7 +177,7 @@ class ResumeTest(unittest.TestCase):
         backup(self.path, frozen)
         self.assertEqual(inspect_backup(frozen)["event_count"], 5)
         self.assertEqual(self.resume(self.signal(observed_at_s=203))["action"], "resumed")
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM quota_denials").fetchone()[0], 0)
 
     def test_released_worker_does_not_erase_a_denial(self):
@@ -198,7 +199,7 @@ class ResumeTest(unittest.TestCase):
         from unittest.mock import patch
         self.park()
         checkpoint = self.db.handoff("job")
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DROP TABLE quota_denials")
             db.execute("PRAGMA user_version = 2")
         original = self.path.read_bytes()
@@ -216,7 +217,7 @@ class ResumeTest(unittest.TestCase):
             with patch.object(Store, "_require_schema", reject_upgrade):
                 with self.assertRaises(DomainError):
                     Store(self.path)
-            with sqlite3.connect(self.path) as db:
+            with closing(sqlite3.connect(self.path)) as db, db:
                 self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
                 self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='quota_denials'").fetchone())
             with Store(self.path, clock=lambda: self.now) as upgraded:
