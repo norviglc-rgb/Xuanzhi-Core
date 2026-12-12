@@ -59,12 +59,39 @@ async def smoke(cli_path, mcp_path, db):
                                   "--key", "take")) == held
             assert (await invoke("task_queue", {"stage": "intake"}))["total"] == 0
 
+            # No model: a CLI reader identifies the exact wait, an MCP callback
+            # acquires it, and a duplicate CLI delivery never issues another go-ahead.
+            import time
+            for revision, state in enumerate(("planning", "planned", "waiting_resource"), 2):
+                move = dict(task_id="install-check", state=state, actor="relay", expected=revision,
+                            fence=held["fence"], key="move-" + state)
+                if state == "waiting_resource":
+                    move["evidence"] = dict(reason="quota_window", reset_at_s=int(time.time()) - 1,
+                                            scope="demo", checkpoint_ref="demo:27", opt_in=True,
+                                            effect="not_started")
+                await invoke("task_transition", move)
+            await invoke("task_release", dict(task_id="install-check", owner="relay",
+                                              fence=held["fence"], key="release2"))
+            status = json.loads(cli(cli_path, db, "resume-status", "install-check"))
+            assert status["action"] == "check_quota"
+            assert status == await invoke("task_resume_status", dict(task_id="install-check"))
+            signal = dict(wait_hash=status["wait_hash"], scope="demo",
+                          observed_at_s=int(time.time()), available=True)
+            args = dict(task_id="install-check", owner="worker", ttl=60, key="continue", signal=signal)
+            blocked = await invoke("task_resume", {**args, "signal": {**signal, "scope": "wrong"}})
+            assert blocked["action"] == "hold"
+            resumed = await invoke("task_resume", args)
+            assert resumed["action"] == "resumed" and resumed["lease"]["fence"] == 3
+            reply = json.loads(cli(cli_path, db, "resume", "install-check", "worker", "--ttl", "60",
+                                   "--key", "continue", "--signal", json.dumps(signal)))
+            assert reply["action"] == "recorded" and reply["revision"] == 6
+
     # Exercise actual platform filesystem primitives, including Windows and
     # macOS no-clobber publication and opening a new recovered ledger.
     frozen, recovered = db.with_name("证据.backup"), db.with_name("恢复.sqlite")
     snap = json.loads(cli(cli_path, db, "backup", str(frozen)))
     inspected = json.loads(cli(cli_path, frozen, "inspect-backup"))
-    assert inspected["event_count"] == snap["event_count"] == 9
+    assert inspected["event_count"] == snap["event_count"] == 13
     operation = ("recover-task", "install-check", "--target", str(recovered), "--new-task-id",
                  "fresh-install-check", "--mode", "fresh-task", "--key", "recover-install-check")
     result = json.loads(cli(cli_path, frozen, *operation))

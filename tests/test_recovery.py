@@ -30,12 +30,12 @@ class RecoveryTest(unittest.TestCase):
     def test_verified_backup_preserves_history_but_cannot_be_opened_live(self):
         original_bytes = self.live.read_bytes()
         result = backup(self.live, self.copy)
-        self.assertEqual(result, {"schema_version": 2, "task_count": 2, "event_count": 3,
+        self.assertEqual(result, {"schema_version": 3, "task_count": 2, "event_count": 3,
                                   "managed_count": 1, "path": str(self.copy),
                                   "sha256": hashlib.sha256(self.copy.read_bytes()).hexdigest()})
         self.assertEqual(self.live.read_bytes(), original_bytes)
         backup_bytes = self.copy.read_bytes()
-        self.assertEqual(inspect_backup(self.copy), {"schema_version": 2, "task_count": 2, "event_count": 3,
+        self.assertEqual(inspect_backup(self.copy), {"schema_version": 3, "task_count": 2, "event_count": 3,
             "managed_count": 1, "tasks": [{"task_id": "another", "title": "Another task", "state": "created",
                 "revision": 1, "head_hash": self._task_head("another"), "managed": False},
                 {"task_id": "原任务", "title": "中文任务", "state": "intake", "revision": 2,
@@ -260,6 +260,7 @@ class RecoveryTest(unittest.TestCase):
         with Store(prior) as store:
             store.create("legacy", "旧账本", key="old")
         with sqlite3.connect(prior) as raw:
+            raw.execute("DROP TABLE quota_denials")
             raw.execute("DROP TABLE lease_receipts")
             raw.execute("DROP TABLE task_leases")
             raw.execute("PRAGMA user_version=1")
@@ -271,7 +272,7 @@ class RecoveryTest(unittest.TestCase):
         result = recover_task(self.copy,self.target,"legacy",new_task_id="recovered:legacy",key="legacy-recovery")
         self.assertEqual(result["lease"]["state"],"unmanaged")
         with sqlite3.connect(self.target) as raw:
-            self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0],2)
+            self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0],3)
 
 
 if __name__ == "__main__":

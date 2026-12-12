@@ -2,6 +2,11 @@
 
 从[本项目的 Releases 页面](https://github.com/norviglc-rgb/Xuanzhi-Core/releases)选择版本。下载该版本下的 `.whl`、`.tar.gz` 和 `SHA256SUMS` 到同一空目录。前者是安装包，后者是可查看、重建的源码包。**不假定 PyPI 上的同名包就是本项目。** 如果看不到对应版本的附件，说明该版本尚未正式发布，仍可使用首页的源码入口。
 
+<a id="upgrade"></a>
+## 已有旧账本？
+
+**先停掉旧版写入进程，按[恢复手册](recovery.md)备份并核验，再升级所有客户端。** 0.7 只读查看和备份不改旧版账本。首次以写模式打开时，将旧格式 1 或 2 在单个事务中迁移到格式 3，用于保存拒绝信号的时间。原任务、事件和租约保留。旧客户端不支持新格式，不要通过改版本号来降级。若要保留下线前的可用旧环境，请在所有进程关停后另存完整工作目录（包括可能存在的 SQLite 配套文件）；封存快照不是可直接写入的工作副本。
+
 ## 1. 核对下载
 
 - Linux：在下载目录运行 `sha256sum -c SHA256SUMS`。
@@ -22,12 +27,12 @@ SHA-256 是下载完整性验证，不是对作者身份的独立签名。请从
 
 ## 2. 安装并亲自验收
 
-需要 Python 3.10 或更高版本。下面以 0.6.0 为例；选其他版本时替换完整文件名。Windows 使用 `py -3` 创建虚拟环境，macOS / Linux 使用 `python3`。不开启环境也能直接调用：
+需要 Python 3.10 或更高版本。下面以 0.7.0 为例；选其他版本时替换完整文件名。Windows 使用 `py -3` 创建虚拟环境，macOS / Linux 使用 `python3`。不开启环境也能直接调用：
 
 | | Windows PowerShell | macOS / Linux |
 |---|---|---|
 | 创建虚拟环境 | `py -3 -m venv .venv` | `python3 -m venv .venv` |
-| 安装核心，不访问包索引 | `.\.venv\Scripts\python -m pip install --no-index --no-deps .\xuanzhi_core-0.6.0-py3-none-any.whl` | `.venv/bin/python -m pip install --no-index --no-deps ./xuanzhi_core-0.6.0-py3-none-any.whl` |
+| 安装核心，不访问包索引 | `.\.venv\Scripts\python -m pip install --no-index --no-deps .\xuanzhi_core-0.7.0-py3-none-any.whl` | `.venv/bin/python -m pip install --no-index --no-deps ./xuanzhi_core-0.7.0-py3-none-any.whl` |
 | 初次体验 | `.\.venv\Scripts\xuanzhi --db demo.sqlite demo` | `.venv/bin/xuanzhi --db demo.sqlite demo` |
 | 核验历史 | `.\.venv\Scripts\xuanzhi --db demo.sqlite verify demo-review` | `.venv/bin/xuanzhi --db demo.sqlite verify demo-review` |
 
@@ -38,11 +43,11 @@ SHA-256 是下载完整性验证，不是对作者身份的独立签名。请从
 仅安装核心不会安装第三方 MCP SDK。需要 MCP 时，改用虚拟环境中的 Python 安装带 extra 的**同一 wheel**：
 
 ```powershell
-.\.venv\Scripts\python -m pip install ".\xuanzhi_core-0.6.0-py3-none-any.whl[mcp]"
+.\.venv\Scripts\python -m pip install ".\xuanzhi_core-0.7.0-py3-none-any.whl[mcp]"
 ```
 
 ```sh
-.venv/bin/python -m pip install './xuanzhi_core-0.6.0-py3-none-any.whl[mcp]'
+.venv/bin/python -m pip install './xuanzhi_core-0.7.0-py3-none-any.whl[mcp]'
 ```
 
 这一步需要包索引或预先准备好的依赖缓存。客户端配置的命令填虚拟环境内 `xuanzhi-mcp` 的**绝对路径**，不要把终端激活脚本当作 MCP 命令。参数与读写区别见 [MCP 手册](mcp.md)。遇到问题请注明系统、Python 版本、安装包版本、CLI 是否通过；不需要提交账本或任何凭据。

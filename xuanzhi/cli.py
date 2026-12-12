@@ -113,6 +113,7 @@ def _parser() -> JsonArgumentParser:
         ("verify", "verify history integrity and reconstruct the current state"),
         ("next", "show allowed next states and required decision evidence"),
         ("lease", "read the current task lease and fencing generation"),
+        ("resume-status", "decide the next step for a resource wait without a model"),
     ):
         command = commands.add_parser(name, help=description)
         command.add_argument("task_id", type=_nonblank)
@@ -131,6 +132,14 @@ def _parser() -> JsonArgumentParser:
             command.add_argument("--ttl", required=True, type=_lease_ttl, help="lease duration in seconds (1–86400)")
         if name in {"renew", "release"}:
             command.add_argument("--fence", required=True, type=_fence, help="current lease generation")
+
+    resume = commands.add_parser("resume", help="atomically take an opted-in quota wait after a fresh observation")
+    resume.add_argument("task_id", type=_nonblank)
+    resume.add_argument("owner", type=_nonblank)
+    resume.add_argument("--ttl", required=True, type=_lease_ttl)
+    resume.add_argument("--key", required=True, type=_nonblank)
+    resume.add_argument("--signal", required=True, type=_evidence, metavar="JSON",
+                        help="wait_hash, scope, observed_at_s and boolean available")
 
     queue = commands.add_parser("queue", help="page through available tasks in one stage (does not reserve work)")
     queue.add_argument("stage", choices=tuple(QUEUE_STAGES))
@@ -231,7 +240,7 @@ def _execute(args: argparse.Namespace) -> Any:
     if args.command == "recover-task":
         from .recovery import recover_task
         return recover_task(args.db, args.target, args.task_id, new_task_id=args.new_task_id, key=args.key)
-    readonly = args.command in {"get", "events", "list", "verify", "brief", "next", "handoff", "lease", "queue"}
+    readonly = args.command in {"get", "events", "list", "verify", "brief", "next", "handoff", "lease", "queue", "resume-status"}
     with Store(args.db, readonly=readonly) as store:
         if args.command == "create":
             return store.create(args.task_id, args.title, key=args.key)
@@ -240,6 +249,10 @@ def _execute(args: argparse.Namespace) -> Any:
                 args.task_id, args.state, expected=args.expected,
                 key=args.key, actor=args.actor, evidence=args.evidence, fence=args.fence,
             )
+        if args.command == "resume-status":
+            return store.resume_status(args.task_id)
+        if args.command == "resume":
+            return store.resume(args.task_id, args.owner, signal=args.signal, ttl=args.ttl, key=args.key)
         if args.command == "lease":
             return store.lease(args.task_id)
         if args.command == "queue":
