@@ -163,6 +163,23 @@ _SCHEMA_VERSION = 2
 _MAX_PAGE_OFFSET = (1 << 63) - 1  # SQLite signed 64-bit LIMIT/OFFSET bindings
 _MAX_PAGE_LIMIT = 500
 
+# A stage selects work; it never performs the corresponding state transition.
+# Running work is deliberately *not* an execution candidate. A missing worker
+# cannot tell us whether a remote action succeeded.
+QUEUE_STAGES = {
+    "intake": ("created", "intake"),
+    "planning": ("planning", "replanning"),
+    "execution": ("planned",),
+    "review": ("waiting_review",),
+    "reconcile": ("running",),
+}
+
+
+def _stage(value: Any) -> str:
+    if type(value) is not str or value not in QUEUE_STAGES:
+        raise DomainError("unknown queue stage")
+    return value
+
 
 def _page_bounds(offset: int, limit: int) -> None:
     if type(offset) is not int or not 0 <= offset <= _MAX_PAGE_OFFSET:
@@ -693,9 +710,70 @@ class Store:
             return
         self._require_lease_owner(self._lease_view(row, self._clock_ms()), owner, fence)
 
+    def _queue_rows(self, db: sqlite3.Connection, stage: str, *, offset: int, limit: int,
+                    count: bool) -> tuple[list[dict[str, Any]], int]:
+        """Query one stage at one instant under the caller's transaction."""
+        states = QUEUE_STAGES[stage]
+        slots = ",".join("?" for _ in states)
+        managed = self._lease_schema_available()
+        now = self._clock_ms()
+        args: tuple[Any, ...] = states
+        if managed:
+            # A legacy, unmanaged running task may still have an active worker.
+            join = "JOIN" if stage == "reconcile" else "LEFT JOIN"
+            source = f"""FROM tasks AS t {join} task_leases AS l ON t.task_id=l.task_id
+                         WHERE t.state IN ({slots})
+                           AND (l.task_id IS NULL OR l.released=1 OR l.expires_at_ms<=?)"""
+            args = (*args, now)
+        elif stage == "reconcile":
+            return [], 0
+        else:
+            source = f"FROM tasks AS t WHERE t.state IN ({slots})"
+        total = db.execute("SELECT COUNT(*) " + source, args).fetchone()[0] if count else 0
+        rows = db.execute("SELECT t.* " + source + " ORDER BY t.updated_at, t.task_id LIMIT ? OFFSET ?",
+                          (*args, limit, offset))
+        items = []
+        for row in rows:
+            task = self._public(row)
+            lease = self._lease_projection(db, task["task_id"]) if managed else None
+            view = self._unmanaged(task["task_id"]) if lease is None else self._lease_view(lease, now)
+            items.append({"task": task, "lease": view})
+        return items, total
+
+    def queue(self, stage: str, *, offset: int = 0, limit: int = 100) -> dict[str, Any]:
+        """Preview available work. A page is not a reservation."""
+        _stage(stage)
+        _page_bounds(offset, limit)
+        with self._transaction(write=False) as db:
+            items, total = self._queue_rows(db, stage, offset=offset, limit=limit, count=True)
+            return _page_result(items, total, offset)
+
+    def claim_next(self, stage: str, owner: str, *, ttl: int, key: str) -> dict[str, Any]:
+        """Claim one available task; successful retries always return the original receipt."""
+        request = dict(operation="claim_next", stage=_stage(stage), owner=_text(owner, "owner"),
+                       ttl=_validate_ttl(ttl))
+        return self._mutate_lease(request, _text(key, "key"))
+
     def _mutate_lease(self, request: dict[str, Any], key: str) -> dict[str, Any]:
-        task_id, owner, op = request["task_id"], request["owner"], request["operation"]
+        owner, op = request["owner"], request["operation"]
         with self._transaction(write=True) as db:
+            if op == "claim_next":
+                # Bind the selected ID into the request hash. Resolve historical
+                # retries *before* looking at today's queue, even when empty.
+                saved = db.execute("SELECT task_id FROM lease_receipts WHERE command_key=?", (key,)).fetchone()
+                if saved is not None:
+                    request = dict(request, task_id=saved["task_id"])
+                else:
+                    if db.execute("SELECT 1 FROM receipts WHERE command_key=?", (key,)).fetchone():
+                        raise DomainError("command key already used for a task request")
+                    items, _ = self._queue_rows(db, request["stage"], offset=0, limit=1, count=False)
+                    if not items:
+                        raise DomainError("no available task in this stage")
+                    task = items[0]["task"]
+                    task_id = task["task_id"]
+                    self._replay(db, task, self._task(db, task_id)["last_hash"])
+                    request = dict(request, task_id=task_id)
+            task_id = request["task_id"]
             prior = self._lease_receipt(db, key, request)
             if prior is not None:
                 # Historical receipt, not a renewal. Never recalculate its
@@ -705,7 +783,7 @@ class Store:
             row = self._lease_projection(db, task_id)
             now = self._clock_ms()
             old = self._unmanaged(task_id) if row is None else self._lease_view(row, now)
-            if op == "claim":
+            if op in {"claim", "claim_next"}:
                 if old["state"] == "active":
                     raise DomainError("task already has an active lease; renew it or wait for expiry/release")
                 fence = _validate_fence((old["fence"] or 0) + 1)

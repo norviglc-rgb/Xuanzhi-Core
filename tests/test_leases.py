@@ -179,6 +179,8 @@ class LeaseTest(unittest.TestCase):
         with Store(old, readonly=True, clock=self.clock) as original_reader:
             self.assertEqual(original_reader.lease("T")["state"], "unmanaged")
             self.assertEqual(original_reader.events("T"), prior_events)
+            self.assertEqual(original_reader.queue("intake")["items"][0]["task"], prior_task)
+            self.assertEqual(original_reader.queue("reconcile")["total"], 0)
             self.assertTrue(original_reader.verify("T")["ok"])
             sqls = []
             original_reader._db.set_trace_callback(sqls.append)

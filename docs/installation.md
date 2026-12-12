@@ -22,12 +22,12 @@ SHA-256 是下载完整性验证，不是对作者身份的独立签名。请从
 
 ## 2. 安装并亲自验收
 
-需要 Python 3.10 或更高版本。下面以 0.5.0 为例；选其他版本时替换完整文件名。Windows 使用 `py -3` 创建虚拟环境，macOS / Linux 使用 `python3`。不开启环境也能直接调用：
+需要 Python 3.10 或更高版本。下面以 0.6.0 为例；选其他版本时替换完整文件名。Windows 使用 `py -3` 创建虚拟环境，macOS / Linux 使用 `python3`。不开启环境也能直接调用：
 
 | | Windows PowerShell | macOS / Linux |
 |---|---|---|
 | 创建虚拟环境 | `py -3 -m venv .venv` | `python3 -m venv .venv` |
-| 安装核心，不访问包索引 | `.\.venv\Scripts\python -m pip install --no-index --no-deps .\xuanzhi_core-0.5.0-py3-none-any.whl` | `.venv/bin/python -m pip install --no-index --no-deps ./xuanzhi_core-0.5.0-py3-none-any.whl` |
+| 安装核心，不访问包索引 | `.\.venv\Scripts\python -m pip install --no-index --no-deps .\xuanzhi_core-0.6.0-py3-none-any.whl` | `.venv/bin/python -m pip install --no-index --no-deps ./xuanzhi_core-0.6.0-py3-none-any.whl` |
 | 初次体验 | `.\.venv\Scripts\xuanzhi --db demo.sqlite demo` | `.venv/bin/xuanzhi --db demo.sqlite demo` |
 | 核验历史 | `.\.venv\Scripts\xuanzhi --db demo.sqlite verify demo-review` | `.venv/bin/xuanzhi --db demo.sqlite verify demo-review` |
 
@@ -38,11 +38,11 @@ SHA-256 是下载完整性验证，不是对作者身份的独立签名。请从
 仅安装核心不会安装第三方 MCP SDK。需要 MCP 时，改用虚拟环境中的 Python 安装带 extra 的**同一 wheel**：
 
 ```powershell
-.\.venv\Scripts\python -m pip install ".\xuanzhi_core-0.5.0-py3-none-any.whl[mcp]"
+.\.venv\Scripts\python -m pip install ".\xuanzhi_core-0.6.0-py3-none-any.whl[mcp]"
 ```
 
 ```sh
-.venv/bin/python -m pip install './xuanzhi_core-0.5.0-py3-none-any.whl[mcp]'
+.venv/bin/python -m pip install './xuanzhi_core-0.6.0-py3-none-any.whl[mcp]'
 ```
 
 这一步需要包索引或预先准备好的依赖缓存。客户端配置的命令填虚拟环境内 `xuanzhi-mcp` 的**绝对路径**，不要把终端激活脚本当作 MCP 命令。参数与读写区别见 [MCP 手册](mcp.md)。遇到问题请注明系统、Python 版本、安装包版本、CLI 是否通过；不需要提交账本或任何凭据。
