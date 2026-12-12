@@ -70,6 +70,7 @@ python -m xuanzhi --db work.sqlite brief --format json
 
 - [发布记录](docs/changes.md)：按版本查看实际进入主分支的能力。
 - [接口、异常与恢复](docs/runtime.md)：给调用方的具体约定。
+- [需求研究与 16 个中断实验](docs/research/continuity.md)：何时应继续、何时必须先核对结果（研究原型，不是自动续跑服务）。
 - [重现一次性能实验](benchmarks/)：比较常规状态读取、分页与全链核验的实际工作量。
 - [为什么先实现账本](docs/decisions/0001-local-governance-ledger.md) · [原始愿景](docs/design/original-vision.md)
 - [正式状态图](policies/state_transitions.yaml) · [旧版工作流提案](workflows/)（提案不等于已连接的服务）
