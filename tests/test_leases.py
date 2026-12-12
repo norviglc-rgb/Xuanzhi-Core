@@ -172,6 +172,7 @@ class LeaseTest(unittest.TestCase):
         # Produce exactly the original pre-lease schema and historical records,
         # then read it with the current client before migrating.
         with sqlite3.connect(old) as conn:
+            conn.execute("DROP TABLE quota_denials")
             conn.execute("DROP TABLE lease_receipts")
             conn.execute("DROP TABLE task_leases")
             conn.execute("PRAGMA user_version = 1")
@@ -202,7 +203,7 @@ class LeaseTest(unittest.TestCase):
                 self.assertTrue(upgraded.verify("T")["ok"])
                 self.assertEqual(original_reader.lease("T"), a)
         with sqlite3.connect(old) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
 
     def test_invalid_v1_not_adopted_and_failed_migration_rolls_back(self):
         malformed = self.path.with_name("bad-v1.sqlite")

@@ -17,7 +17,7 @@ import time
 from typing import Any
 
 from .kernel import (
-    DomainError, Store, _APPLICATION_ID, _BACKUP_APPLICATION_ID, _RECOVERY_APPLICATION_ID, _SCHEMA_VERSION, _digest, _now, _stored_lease,
+    DomainError, Store, _APPLICATION_ID, _BACKUP_APPLICATION_ID, _RECOVERY_APPLICATION_ID, _READABLE_VERSIONS, _digest, _now, _stored_lease,
     _text, _event_body, ALLOWED,
 )
 
@@ -88,12 +88,18 @@ def _inspect_open(store: Store, db: sqlite3.Connection) -> dict[str, Any]:
     if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
         raise DomainError("SQLite foreign key integrity check failed")
     app, version = store._schema_identity()
-    if app != _APPLICATION_ID or version not in (1, _SCHEMA_VERSION):
+    if app != _APPLICATION_ID or version not in _READABLE_VERSIONS:
         raise DomainError("foreign or unsupported task ledger format")
     store._require_schema(version)
     if version >= 2 and db.execute("""SELECT 1 FROM receipts r JOIN lease_receipts l
                                       ON r.command_key=l.command_key LIMIT 1""").fetchone():
         raise DomainError("duplicate command key across task and lease history")
+
+    if version >= 3 and db.execute("""SELECT 1 FROM quota_denials d JOIN tasks t ON t.task_id=d.task_id
+                                      WHERE t.state != 'waiting_resource' OR t.last_hash != d.wait_hash
+                                      OR typeof(d.observed_at_s) != 'integer' OR d.observed_at_s<=0
+                                      LIMIT 1""").fetchone():
+        raise DomainError("invalid quota denial in snapshot")
 
     tasks = []
     event_count = managed_count = 0

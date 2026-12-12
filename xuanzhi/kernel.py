@@ -158,7 +158,8 @@ def _now() -> str:
 _APPLICATION_ID = 0x585A4331  # XZC1 / Xuanzhi Core
 _RECOVERY_APPLICATION_ID = 0x585A5243  # XZRC / fresh recovered ledger
 _BACKUP_APPLICATION_ID = 0x585A424B  # XZBK / sealed historical backup
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
+_READABLE_VERSIONS = (1, 2, _SCHEMA_VERSION)
 
 _MAX_PAGE_OFFSET = (1 << 63) - 1  # SQLite signed 64-bit LIMIT/OFFSET bindings
 _MAX_PAGE_LIMIT = 500
@@ -232,7 +233,14 @@ CREATE TABLE lease_receipts (
 );
 CREATE INDEX lease_receipts_task_id_idx ON lease_receipts(task_id);
 """
-_SCHEMA = _SCHEMA_V1 + _LEASE_SCHEMA
+_OBSERVATION_SCHEMA = """
+CREATE TABLE quota_denials (
+  task_id TEXT NOT NULL PRIMARY KEY REFERENCES tasks(task_id),
+  wait_hash TEXT NOT NULL,
+  observed_at_s INTEGER NOT NULL CHECK(observed_at_s > 0)
+);
+"""
+_SCHEMA = _SCHEMA_V1 + _LEASE_SCHEMA + _OBSERVATION_SCHEMA
 _MAX_FENCE = (1 << 63) - 1
 _MAX_LEASE_TTL = 86_400
 _LEASE_FIELDS = {"task_id", "state", "owner", "fence", "expires_at_ms"}
@@ -372,7 +380,7 @@ class Store:
             if readonly:
                 with self._transaction(write=False):
                     identity, version = self._schema_identity()
-                    if identity != _APPLICATION_ID or version not in (1, _SCHEMA_VERSION):
+                    if identity != _APPLICATION_ID or version not in _READABLE_VERSIONS:
                         raise DomainError("foreign or unsupported task ledger format")
                     self._require_schema(version)
                     self._schema_version = version
@@ -407,9 +415,13 @@ class Store:
             identity = self._schema_identity()
             if identity == (_APPLICATION_ID, _SCHEMA_VERSION):
                 self._require_schema(_SCHEMA_VERSION)
-            elif identity == (_APPLICATION_ID, 1):
-                self._require_schema(1)  # don't adopt a merely marked foreign DB
-                self._create_schema(db, _LEASE_SCHEMA)
+            elif identity[0] == _APPLICATION_ID and identity[1] in (1, 2):
+                self._require_schema(identity[1])  # validate before touching legacy files
+                if identity[1] == 1:
+                    self._create_schema(db, _LEASE_SCHEMA)
+                    db.execute("PRAGMA user_version = 2")
+                    self._require_schema(2)
+                self._create_schema(db, _OBSERVATION_SCHEMA)
                 db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
                 self._require_schema(_SCHEMA_VERSION)
             elif identity == (0, 0):
@@ -424,7 +436,7 @@ class Store:
         self._schema_version = _SCHEMA_VERSION
 
     def _require_schema(self, version: int) -> None:
-        if self._schema_identity() != (_APPLICATION_ID, version) or version not in (1, _SCHEMA_VERSION):
+        if self._schema_identity() != (_APPLICATION_ID, version) or version not in _READABLE_VERSIONS:
             raise DomainError("foreign or unsupported task ledger format")
         required = {
             "tasks": (*_PUBLIC_FIELDS, "last_hash"),
@@ -449,11 +461,15 @@ class Store:
             primary.update(task_leases=("task_id",), lease_receipts=("command_key",))
             fk = {("tasks", "task_id", "task_id", "NO ACTION", "NO ACTION", "NONE")}
             foreign.update(task_leases=fk, lease_receipts=fk)
+        if version >= 3:
+            required["quota_denials"] = ("task_id", "wait_hash", "observed_at_s")
+            primary["quota_denials"] = ("task_id",)
+            foreign["quota_denials"] = foreign["task_leases"]
         tables = {row[0] for row in self._db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         marker = self._db.execute("PRAGMA application_id").fetchone()[0]
         has_origin = marker == _RECOVERY_APPLICATION_ID or (marker == _BACKUP_APPLICATION_ID and "recovery_origin" in tables)
         if has_origin:
-            if version != _SCHEMA_VERSION:
+            if version < 2:
                 raise DomainError("unsupported recovery ledger format")
             required["recovery_origin"] = ("marker", "request_hash", "task_id", "command_key")
             primary["recovery_origin"] = ("marker",)
@@ -471,7 +487,7 @@ class Store:
             for row in columns:
                 _, name, kind, notnull, default, pk, hidden = row
                 required_pk = primary[table].index(name) + 1 if name in primary[table] else 0
-                required_type = "INTEGER" if name in ("revision", "fence", "expires_at_ms", "released") else "TEXT"
+                required_type = "INTEGER" if name in ("revision", "fence", "expires_at_ms", "released", "observed_at_s") else "TEXT"
                 if (kind.upper() != required_type or pk != required_pk or default is not None
                         or hidden or (not notnull and (table, name) not in legacy_nullable_pk)):
                     raise DomainError(f"invalid schema constraint: {table}.{name}")
@@ -582,7 +598,7 @@ class Store:
                 return prior
             if db.execute("SELECT 1 FROM tasks WHERE task_id = ?", (task_id,)).fetchone():
                 raise DomainError(f"task already exists: {task_id}")
-            at = _now()
+            at = self._event_time()
             snapshot = dict(task_id=task_id, title=title, state="created", revision=1,
                             created_at=at, updated_at=at)
             body = dict(task_id=task_id, title=title, revision=1, from_state=None,
@@ -608,29 +624,47 @@ class Store:
         if fence is not None:
             request["fence"] = _validate_fence(fence)
         with self._transaction(write=True) as db:
-            prior = self._receipt(db, key, request)
-            if prior is not None:
-                return prior
-            current = self._task(db, task_id)
-            self._guard_fence(db, task_id, actor, fence)
-            if current["revision"] != expected:
-                raise DomainError(f"revision conflict: expected {expected}, found {current['revision']}")
-            _guard(current["state"], state, proof)
-            at = _now()
-            body = dict(task_id=task_id, title=current["title"], revision=expected + 1,
-                        from_state=current["state"], state=state, actor=actor,
-                        evidence=proof, key=key, at=at, prev_hash=current["last_hash"])
-            if fence is not None:
-                body["fence"] = fence
-            snapshot = self._public(current)
-            snapshot.update(state=state, revision=expected + 1, updated_at=at)
-            updated = db.execute("""UPDATE tasks SET state=?,revision=?,updated_at=?,last_hash=?
-                                  WHERE task_id=? AND revision=?""",
-                                 (state, expected + 1, at, _digest(body), task_id, expected))
-            if updated.rowcount != 1:
-                raise DomainError("revision conflict")
-            self._record(db, body, request, snapshot)
-            return snapshot
+            return self._write_transition(db, request, key)
+
+    def _write_transition(self, db: sqlite3.Connection, request: dict, key: str) -> dict:
+        task_id, state, expected = request["task_id"], request["state"], request["expected"]
+        actor, proof, fence = request["actor"], request["evidence"], request.get("fence")
+        prior = self._receipt(db, key, request)
+        if prior is not None:
+            return prior
+        current = self._task(db, task_id)
+        self._guard_fence(db, task_id, actor, fence)
+        if current["revision"] != expected:
+            raise DomainError(f"revision conflict: expected {expected}, found {current['revision']}")
+        _guard(current["state"], state, proof)
+        at = self._event_time()
+        body = dict(task_id=task_id, title=current["title"], revision=expected + 1,
+                    from_state=current["state"], state=state, actor=actor,
+                    evidence=proof, key=key, at=at, prev_hash=current["last_hash"])
+        if fence is not None:
+            body["fence"] = fence
+        snapshot = self._public(current)
+        snapshot.update(state=state, revision=expected + 1, updated_at=at)
+        updated = db.execute("""UPDATE tasks SET state=?,revision=?,updated_at=?,last_hash=?
+                              WHERE task_id=? AND revision=?""",
+                             (state, expected + 1, at, _digest(body), task_id, expected))
+        if updated.rowcount != 1:
+            raise DomainError("revision conflict")
+        if current["state"] == "waiting_resource":
+            # A denial belongs only to this exact wait. Re-entry starts fresh.
+            db.execute("DELETE FROM quota_denials WHERE task_id=?", (task_id,))
+        self._record(db, body, request, snapshot)
+        return snapshot
+
+    def _event_time(self) -> str:
+        if self._clock is time.time:
+            return _now()
+        # Test/simulation clocks must also date the wait event itself.
+        try:
+            at = datetime.fromtimestamp(self._clock_ms() / 1000, timezone.utc)
+        except (OverflowError, OSError, ValueError) as exc:
+            raise DomainError("clock outside representable event dates") from exc
+        return at.isoformat(timespec="microseconds")
 
     def _clock_ms(self) -> int:
         # Persisted expiration must be comparable across process restarts.
@@ -648,7 +682,7 @@ class Store:
         # by another process. Read the marker in this transaction, not an
         # earlier cached snapshot, and recheck the new schema if it changed.
         app, version = self._schema_identity()
-        if app != _APPLICATION_ID or version not in (1, _SCHEMA_VERSION):
+        if app != _APPLICATION_ID or version not in _READABLE_VERSIONS:
             raise DomainError("foreign or unsupported task ledger format")
         if version != self._schema_version:
             self._require_schema(version)
@@ -755,9 +789,8 @@ class Store:
         return self._mutate_lease(request, _text(key, "key"))
 
     def _mutate_lease(self, request: dict[str, Any], key: str) -> dict[str, Any]:
-        owner, op = request["owner"], request["operation"]
         with self._transaction(write=True) as db:
-            if op == "claim_next":
+            if request["operation"] == "claim_next":
                 # Bind the selected ID into the request hash. Resolve historical
                 # retries *before* looking at today's queue, even when empty.
                 saved = db.execute("SELECT task_id FROM lease_receipts WHERE command_key=?", (key,)).fetchone()
@@ -773,41 +806,156 @@ class Store:
                     task_id = task["task_id"]
                     self._replay(db, task, self._task(db, task_id)["last_hash"])
                     request = dict(request, task_id=task_id)
-            task_id = request["task_id"]
-            prior = self._lease_receipt(db, key, request)
-            if prior is not None:
-                # Historical receipt, not a renewal. Never recalculate its
-                # expiry or substitute the current lease for an old outcome.
-                return prior
-            self._task(db, task_id)
-            row = self._lease_projection(db, task_id)
-            now = self._clock_ms()
-            old = self._unmanaged(task_id) if row is None else self._lease_view(row, now)
-            if op in {"claim", "claim_next"}:
-                if old["state"] == "active":
-                    raise DomainError("task already has an active lease; renew it or wait for expiry/release")
-                fence = _validate_fence((old["fence"] or 0) + 1)
-                expiry = _validate_expiry(now + request["ttl"] * 1000)
+            return self._write_lease(db, request, key)
+
+    def _write_lease(self, db: sqlite3.Connection, request: dict, key: str) -> dict:
+        owner, op = request["owner"], request["operation"]
+        task_id = request["task_id"]
+        prior = self._lease_receipt(db, key, request)
+        if prior is not None:
+            # Historical receipt, not a renewal. Never recalculate its
+            # expiry or substitute the current lease for an old outcome.
+            return prior
+        self._task(db, task_id)
+        row = self._lease_projection(db, task_id)
+        now = self._clock_ms()
+        old = self._unmanaged(task_id) if row is None else self._lease_view(row, now)
+        if op in {"claim", "claim_next", "resume"}:
+            if old["state"] == "active":
+                raise DomainError("task already has an active lease; renew it or wait for expiry/release")
+            fence = _validate_fence((old["fence"] or 0) + 1)
+            expiry = _validate_expiry(now + request["ttl"] * 1000)
+            released = 0
+        else:
+            fence = request["fence"]
+            self._require_lease_owner(old, owner, fence)
+            expiry = old["expires_at_ms"]
+            if op == "renew":
+                expiry = max(expiry, _validate_expiry(now + request["ttl"] * 1000))
                 released = 0
             else:
-                fence = request["fence"]
-                self._require_lease_owner(old, owner, fence)
-                expiry = old["expires_at_ms"]
-                if op == "renew":
-                    expiry = max(expiry, _validate_expiry(now + request["ttl"] * 1000))
-                    released = 0
-                else:
-                    released = 1
-            db.execute("""INSERT INTO task_leases (task_id,owner,fence,expires_at_ms,released)
-                          VALUES (?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET
-                          owner=excluded.owner, fence=excluded.fence,
-                          expires_at_ms=excluded.expires_at_ms, released=excluded.released""",
-                       (task_id, owner, fence, expiry, released))
-            result = dict(task_id=task_id, state="released" if released else "active", owner=owner,
-                          fence=fence, expires_at_ms=expiry)
-            db.execute("INSERT INTO lease_receipts VALUES (?,?,?,?)",
-                       (key, task_id, _digest(request), _json(result)))
-            return result
+                released = 1
+        db.execute("""INSERT INTO task_leases (task_id,owner,fence,expires_at_ms,released)
+                      VALUES (?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET
+                      owner=excluded.owner, fence=excluded.fence,
+                      expires_at_ms=excluded.expires_at_ms, released=excluded.released""",
+                   (task_id, owner, fence, expiry, released))
+        result = dict(task_id=task_id, state="released" if released else "active", owner=owner,
+                      fence=fence, expires_at_ms=expiry)
+        db.execute("INSERT INTO lease_receipts VALUES (?,?,?,?)",
+                   (key, task_id, _digest(request), _json(result)))
+        return result
+
+    def _resume_status(self, db: sqlite3.Connection, task_id: str) -> tuple[dict, int]:
+        row = self._task(db, task_id)
+        task = self._public(row)
+        integrity, recent = self._replay(db, task, row["last_hash"], limit=1)
+        now = self._clock_ms()
+        result = dict(task_id=task_id, revision=task["revision"])
+        state = task["state"]
+        lease = self._lease_projection(db, task_id) if self._lease_schema_available() else None
+        if state not in {"running", "waiting_resource"}:
+            return dict(result, action="hold", reason=state), now
+        busy = None
+        if lease is not None:
+            lease_view = self._lease_view(lease, now)
+            if lease_view["state"] == "active":
+                busy = dict(result, action="in_use", reason="active_lease",
+                            lease_until_ms=lease_view["expires_at_ms"])
+        if state == "running":
+            if busy:
+                return busy, now
+            if lease is None:
+                return dict(result, action="hold", reason="unmanaged_run"), now
+            return dict(result, action="reconcile", reason="interrupted_run"), now
+
+        meta = recent[-1]["evidence"]
+        if meta.get("reason") != "quota_window" or meta.get("opt_in") is not True:
+            return dict(result, action="hold", reason="not_opted_in_quota_wait"), now
+        reset = meta.get("reset_at_s")
+        try:
+            scope = _text(meta.get("scope"), "scope")
+            ref = _text(meta.get("checkpoint_ref"), "checkpoint_ref")
+            at = datetime.fromisoformat(recent[-1]["at"])
+            if at.tzinfo is None or type(reset) is not int or not 0 < reset <= _MAX_FENCE // 1000:
+                raise ValueError
+            wait_at_s = int(at.timestamp())
+        except (ValueError, OSError, OverflowError):
+            return dict(result, action="hold", reason="missing_wait_metadata"), now
+        result.update(checkpoint_ref=ref, scope=scope, wait_hash=integrity["head_hash"],
+                      reset_at_s=reset, wait_at_s=wait_at_s)
+        if meta.get("effect") != "not_started":
+            return busy or dict(result, action="reconcile", reason="check_external_result"), now
+        if busy:
+            return {**result, **busy}, now
+        if now < reset * 1000:
+            return dict(result, action="wait", reason="before_reset"), now
+        return dict(result, action="check_quota", reason="fresh_signal_required"), now
+
+    def resume_status(self, task_id: str) -> dict[str, Any]:
+        """Decide what the caller should check next; never implies authorization."""
+        with self._transaction(write=False) as db:
+            return self._resume_status(db, _text(task_id, "task_id"))[0]
+
+    def resume(self, task_id: str, owner: str, *, ttl: int, key: str,
+               signal: dict[str, Any]) -> dict[str, Any]:
+        """Consume one fresh provider observation. No network or model calls."""
+        task_id, owner, key = _text(task_id, "task_id"), _text(owner, "owner"), _text(key, "key")
+        signal = _evidence(signal)
+        if (set(signal) != {"wait_hash", "scope", "observed_at_s", "available"}
+                or type(signal["available"]) is not bool
+                or type(signal["observed_at_s"]) is not int or signal["observed_at_s"] <= 0):
+            raise DomainError("expected wait_hash, scope, observed_at_s and boolean available")
+        _text(signal["scope"], "scope")
+        digest = _text(signal["wait_hash"], "wait_hash")
+        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise DomainError("wait_hash must be a lowercase SHA-256 digest")
+        request = dict(operation="resume", task_id=task_id, owner=owner,
+                       ttl=_validate_ttl(ttl), signal=signal)
+        with self._transaction(write=True) as db:
+            prior = self._lease_receipt(db, key, request)
+            result, now = self._resume_status(db, task_id)
+            if prior is not None:
+                # Never tell a redelivered callback to send the external action again.
+                return dict(task_id=task_id, revision=result["revision"], action="recorded",
+                            reason="already_handled")
+            # Accept a negative observation even during handoff, but never
+            # admit a new worker while the previous one still holds a lease.
+            busy = result["action"] == "in_use"
+            if result["action"] != "check_quota" and not (
+                    busy and "wait_hash" in result and not signal["available"]):
+                return result
+            if digest != result["wait_hash"] or signal["scope"] != result["scope"]:
+                return dict(result, action="hold", reason="different_wait_or_scope")
+            observed = signal["observed_at_s"]
+            if (observed < max(result["wait_at_s"], result["reset_at_s"])
+                    or not 0 <= now // 1000 - observed <= 60):
+                return result if busy else dict(result, reason="observation_out_of_window")
+            denial = db.execute("SELECT * FROM quota_denials WHERE task_id=?", (task_id,)).fetchone()
+            if denial is not None:
+                if denial["wait_hash"] != digest or type(denial["observed_at_s"]) is not int or denial["observed_at_s"] <= 0:
+                    raise DomainError("invalid quota denial for current wait")
+                if observed <= denial["observed_at_s"]:
+                    return result if busy else dict(result, action="wait", reason="quota_unavailable")
+            if not signal["available"]:
+                # One high-water mark per live wait. A delayed positive signal
+                # cannot undo an already seen denial, even across a restart.
+                db.execute("""INSERT INTO quota_denials VALUES (?, ?, ?)
+                              ON CONFLICT(task_id) DO UPDATE SET observed_at_s=excluded.observed_at_s""",
+                           (task_id, digest, observed))
+                return result if busy else dict(result, action="wait", reason="quota_unavailable")
+
+            # One write transaction: either both the lease and transition persist,
+            # or neither does. No HTTP request or external action inside the lock.
+            lease = self._write_lease(db, request, key)
+            proof = dict(wait_hash=digest, scope=result["scope"], checkpoint_ref=result["checkpoint_ref"],
+                         observed_at_s=observed, reason="quota_available")
+            move_key = "resume-event:" + _digest(key)
+            move = dict(operation="transition", task_id=task_id, state="running",
+                        expected=result["revision"], actor=owner, evidence=proof, fence=lease["fence"])
+            task = self._write_transition(db, move, move_key)
+            return dict(result, action="resumed", reason="quota_available",
+                        revision=task["revision"], lease=lease)
 
     def claim(self, task_id: str, owner: str, *, ttl: int, key: str) -> dict[str, Any]:
         """Claim a currently unowned/expired/released task with a fresh durable fence."""

@@ -4,7 +4,7 @@
 
 ## 在一个空目录里试两位协作者
 
-安装 [0.6 系列发行包](installation.md)，或在源码根目录把命令中的 `xuanzhi` 改成 `python -m xuanzhi`。
+安装 [0.6 或更高版本发行包](installation.md)，或在源码根目录把命令中的 `xuanzhi` 改成 `python -m xuanzhi`。
 
 ```shell
 xuanzhi --db team.sqlite create A "检查离线安装包" --key create-A
@@ -45,7 +45,7 @@ xuanzhi --db team.sqlite handoff A
 ## 给程序使用
 
 - **先看，非必需**：`task_queue` 接收 `{"stage":"execution","offset":0,"limit":20}`，返回 `items`（每项包含 `task` 和 `lease`）、`total`、`next_offset`，CLI 对应 `queue execution --offset 0 --limit 20`。默认每页 100，最大 500。单次读取共用一个快照和一个时刻；翻页时其他协作者可能已领取，不以页码保证不漏单。
-- **直接领取**：写模式 MCP 工具 `task_claim_next` 接收 `{"stage":"execution","owner":"worker-2","ttl":300,"key":"request-271"}`。优先任务更新时间最早者，同一时刻按任务编号排序。查询候选、核验所选任务的事件和回执、分配租约，在同一 SQLite 写事务中完成。旧账本格式和已有按编号认领方式不变。
+- **直接领取**：写模式 MCP 工具 `task_claim_next` 接收 `{"stage":"execution","owner":"worker-2","ttl":300,"key":"request-271"}`。优先任务更新时间最早者，同一时刻按任务编号排序。查询候选、核验所选任务的事件和回执、分配租约，在同一 SQLite 写事务中完成。已有按编号认领方式不变。从旧版迁移见[升级说明](installation.md#upgrade)。
 - **核对再处理**：从领取结果的 `task_id` 调用 `task_handoff`。确认当前状态符合本次分工，租约仍有效，持有者及代数与本次领取一致。不要把回执中的历史状态当作现在有权限。对外动作仍需业务自己的去重和核对机制。
 - **空队列**：直接领取没有候选时返回领域错误 `no available task in this stage`（CLI 退出码 3），不记成功回执。等候真实变化后再尝试；不要把所有领域错误都当作空队列。发现事件损坏时不发租约，按[恢复手册](recovery.md)核验。明确无法继续的任务应转到相应等待或阻塞状态，仅释放而不更新任务状态可能让下一位仍领到它。
 - **断连**：原样重投同一请求，成功的请求键在整个账本内唯一，不能改阶段、身份或期限复用。下一次新领取用新键。

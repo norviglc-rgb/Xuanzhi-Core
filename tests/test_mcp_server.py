@@ -114,14 +114,14 @@ class McpServerTests(unittest.TestCase):
                     self.assertIsNotNone(initialized.capabilities.tools)
                     result = await session.list_tools()
                     names = {tool.name for tool in result.tools}
-                    self.assertEqual(names, {"task_list", "task_queue", "task_get", "task_events", "task_verify",
+                    self.assertEqual(names, {"task_list", "task_resume_status", "task_queue", "task_get", "task_events", "task_verify",
                                                  "task_next", "task_brief", "task_handoff", "task_lease", "task_create", "task_transition",
-                                                 "task_claim", "task_claim_next", "task_renew", "task_release"})
+                                                 "task_claim", "task_claim_next", "task_resume", "task_renew", "task_release"})
                     for tool in result.tools:
                         self.assertIsNotNone(tool.outputSchema)
                         self.assertFalse(tool.annotations.openWorldHint)
                         self.assertTrue(tool.annotations.idempotentHint)
-                        self.assertEqual(tool.annotations.readOnlyHint, not (tool.name in {"task_create", "task_transition", "task_claim", "task_claim_next", "task_renew", "task_release"}))
+                        self.assertEqual(tool.annotations.readOnlyHint, not (tool.name in {"task_create", "task_transition", "task_claim", "task_claim_next", "task_resume", "task_renew", "task_release"}))
                         self.assertFalse(tool.inputSchema["additionalProperties"])
                         self.assertNotIn("path", tool.inputSchema["properties"])
                         self.assertNotIn("sql", tool.inputSchema["properties"])
@@ -198,7 +198,7 @@ class McpServerTests(unittest.TestCase):
                 async with ClientSession(reader, writer) as session:
                     await session.initialize()
                     listing = await session.list_tools()
-                    self.assertEqual(len(listing.tools), 9)
+                    self.assertEqual(len(listing.tools), 10)
                     self.assertTrue(all(tool.annotations.readOnlyHint for tool in listing.tools))
                     self.assertEqual((await success(session, "task_get", {"task_id": "验收"}))["state"], "completed")
                     self.assertEqual((await success(session, "task_verify", {"task_id": "验收"}))["event_count"], 7)
@@ -337,10 +337,12 @@ class McpServerTests(unittest.TestCase):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     readonly_names = {tool.name for tool in (await session.list_tools()).tools}
+                    self.assertIn("task_resume_status", readonly_names)
+                    self.assertEqual((await checked(session, "task_resume_status", {"task_id": "race"}))["action"], "hold")
                     self.assertIn("task_lease", readonly_names)
                     self.assertIn("task_queue", readonly_names)
                     self.assertEqual((await checked(session, "task_queue", {"stage": "intake"}))["total"], 0)
-                    self.assertFalse({"task_claim", "task_claim_next", "task_renew", "task_release", "task_transition"} & readonly_names)
+                    self.assertFalse({"task_claim", "task_claim_next", "task_resume", "task_renew", "task_release", "task_transition"} & readonly_names)
                     self.assertEqual(await checked(session, "task_lease", {"task_id": "race"}), second)
                     packet = await checked(session, "task_handoff", {"task_id": "race"})
                     self.assertEqual(packet["lease"], second)
@@ -399,7 +401,7 @@ class McpServerTests(unittest.TestCase):
                 await send({"jsonrpc": "2.0", "id": 18, "method": "tools/list"})
                 tools = await receive()
                 self.assertEqual(tools["id"], 18)
-                self.assertEqual(len(tools["result"]["tools"]), 9)
+                self.assertEqual(len(tools["result"]["tools"]), 10)
                 await send({"jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": {
                     "name": "task_get", "arguments": {"task_id": "raw"},
                 }})

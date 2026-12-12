@@ -96,6 +96,19 @@ _LEASE = {
 }
 
 
+_RESUME = _input({
+    "task_id": _STR, "revision": _POS, "reason": _STR,
+    "action": {"enum": ["hold", "wait", "check_quota", "in_use", "reconcile", "resumed", "recorded"]},
+    "lease_until_ms": _POS, "scope": _STR, "checkpoint_ref": _STR, "reset_at_s": _POS,
+    "wait_at_s": {"type": "integer", "minimum": 0},
+    "wait_hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "lease": _LEASE,
+}, ("task_id", "revision", "action", "reason"))
+
+_SIGNAL = _input({
+    "scope": _STR, "wait_hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "observed_at_s": _POS, "available": {"type": "boolean"},
+}, ("scope", "wait_hash", "observed_at_s", "available"))
+
 _HANDOFF = _input({
     "schema_version": {"type": "integer", "const": 1},
     "task": _TASK,
@@ -124,6 +137,9 @@ def _tool_specs(write: bool) -> list[dict]:
          _input({"stage": _STAGE, **_PAGE}, ("stage",)),
          {**_LIST_PAGE, "properties": {**_LIST_PAGE["properties"], "items": {
              "type": "array", "items": _input({"task": _TASK, "lease": _LEASE}, ("task", "lease"))}}}, False),
+        ("task_resume_status", "Decide whether a task needs waiting, quota confirmation or reconciliation. "
+         "Read-only; check_quota means obtain a fresh observation from the matching provider.",
+         _input({"task_id": _STR}, ("task_id",)), _RESUME, False),
         ("task_get", "Get the current state and revision of one task.",
          _input({"task_id": _STR}, ("task_id",)), _TASK, False),
         ("task_events", "Read a task's ordered event history, including evidence references and hashes.",
@@ -155,6 +171,10 @@ def _tool_specs(write: bool) -> list[dict]:
             ("task_create", "Create one task at revision 1. Reuse the same key for an identical retry.",
              _input({"task_id": _STR, "title": _STR, "key": _STR}, ("task_id", "title", "key")),
              _TASK, True),
+            ("task_resume", "Consume a fresh quota observation for the exact opted-in wait. Only resumed "
+             "means a new local lease and transition. A replay returns recorded; never retry external effects.",
+             _input({"task_id": _STR, "owner": _STR, "signal": _SIGNAL, "ttl": _TTL, "key": _STR},
+                    ("task_id", "owner", "signal", "ttl", "key")), _RESUME, True),
             ("task_claim_next", "Atomically claim one available task in this stage without advancing it. "
              "On retry the receipt is historical: confirm task_handoff before acting. Reconcile means "
              "inspect external outcomes, not retry them. An empty stage returns a domain error.",
@@ -189,7 +209,7 @@ def _tool_specs(write: bool) -> list[dict]:
             "outputSchema": _output(output),
             "annotations": {
                 "readOnlyHint": not mutating,
-                "destructiveHint": name in {"task_transition", "task_release"},
+                "destructiveHint": name in {"task_transition", "task_release", "task_resume"},
                 "idempotentHint": True, "openWorldHint": False,
             },
         }
@@ -222,6 +242,10 @@ def _execute(store: Store, name: str, a: dict) -> Any:
         return build_brief(store)
     if name == "task_lease":
         return store.lease(a["task_id"])
+    if name == "task_resume_status":
+        return store.resume_status(a["task_id"])
+    if name == "task_resume":
+        return store.resume(a["task_id"], a["owner"], ttl=a["ttl"], key=a["key"], signal=a["signal"])
     if name == "task_queue":
         return store.queue(a["stage"], **_page_arguments(a))
     if name == "task_claim_next":
@@ -295,6 +319,7 @@ def _build_server(store: Store, *, write: bool):
             "task_list": ("offset", "limit"),
             "task_queue": ("offset", "limit"),
             "task_claim_next": ("ttl",),
+            "task_resume": ("ttl",),
             "task_events": ("offset", "limit"),
             "task_handoff": ("limit",),
             "task_transition": ("expected", "fence"),
