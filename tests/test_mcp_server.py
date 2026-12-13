@@ -114,7 +114,7 @@ class McpServerTests(unittest.TestCase):
                     self.assertIsNotNone(initialized.capabilities.tools)
                     result = await session.list_tools()
                     names = {tool.name for tool in result.tools}
-                    self.assertEqual(names, {"task_list", "task_resume_status", "task_queue", "task_get", "task_events", "task_verify",
+                    self.assertEqual(names, {"task_list", "task_resume_plan", "task_resume_status", "task_queue", "task_get", "task_events", "task_verify",
                                                  "task_next", "task_brief", "task_handoff", "task_lease", "task_create", "task_transition",
                                                  "task_claim", "task_claim_next", "task_resume", "task_renew", "task_release"})
                     for tool in result.tools:
@@ -198,7 +198,7 @@ class McpServerTests(unittest.TestCase):
                 async with ClientSession(reader, writer) as session:
                     await session.initialize()
                     listing = await session.list_tools()
-                    self.assertEqual(len(listing.tools), 10)
+                    self.assertEqual(len(listing.tools), 11)
                     self.assertTrue(all(tool.annotations.readOnlyHint for tool in listing.tools))
                     self.assertEqual((await success(session, "task_get", {"task_id": "验收"}))["state"], "completed")
                     self.assertEqual((await success(session, "task_verify", {"task_id": "验收"}))["event_count"], 7)
@@ -338,6 +338,9 @@ class McpServerTests(unittest.TestCase):
                     await session.initialize()
                     readonly_names = {tool.name for tool in (await session.list_tools()).tools}
                     self.assertIn("task_resume_status", readonly_names)
+                    self.assertIn("task_resume_plan", readonly_names)
+                    plan = await checked(session, "task_resume_plan", {"limit": 1})
+                    self.assertNotIn("resumed", [item["action"] for item in plan["items"]])
                     self.assertEqual((await checked(session, "task_resume_status", {"task_id": "race"}))["action"], "hold")
                     self.assertIn("task_lease", readonly_names)
                     self.assertIn("task_queue", readonly_names)
@@ -401,7 +404,7 @@ class McpServerTests(unittest.TestCase):
                 await send({"jsonrpc": "2.0", "id": 18, "method": "tools/list"})
                 tools = await receive()
                 self.assertEqual(tools["id"], 18)
-                self.assertEqual(len(tools["result"]["tools"]), 10)
+                self.assertEqual(len(tools["result"]["tools"]), 11)
                 await send({"jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": {
                     "name": "task_get", "arguments": {"task_id": "raw"},
                 }})

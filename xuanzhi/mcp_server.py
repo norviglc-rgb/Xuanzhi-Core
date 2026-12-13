@@ -104,6 +104,17 @@ _RESUME = _input({
     "wait_hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "lease": _LEASE,
 }, ("task_id", "revision", "action", "reason"))
 
+_PLAN = _input({
+    "workflow_version": {"type": "string", "const": "1.1.0"},
+    "quota_checks": {"type": "array", "maxItems": 500, "items": _input({
+        "scope": _STR, "task_ids": {"type": "array", "items": _STR, "minItems": 1, "maxItems": 500},
+    }, ("scope", "task_ids"))},
+    "next_wake_ms": {"anyOf": [_POS, {"type": "null"}]},
+    "checked_at_ms": {"type": "integer", "minimum": 0},
+    "items": {"type": "array", "items": _RESUME, "maxItems": 500},
+    "next_after": {"anyOf": [_STR, {"type": "null"}]},
+}, ("workflow_version", "checked_at_ms", "items", "next_after", "quota_checks", "next_wake_ms"))
+
 _SIGNAL = _input({
     "scope": _STR, "wait_hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
     "observed_at_s": _POS, "available": {"type": "boolean"},
@@ -137,6 +148,9 @@ def _tool_specs(write: bool) -> list[dict]:
          _input({"stage": _STAGE, **_PAGE}, ("stage",)),
          {**_LIST_PAGE, "properties": {**_LIST_PAGE["properties"], "items": {
              "type": "array", "items": _input({"task": _TASK, "lease": _LEASE}, ("task", "lease"))}}}, False),
+        ("task_resume_plan", "Read a startup page of pending checks. Use next_after as after on the next page. "
+         "This never reserves work or authorizes execution.",
+         _input({"after": _STR, "limit": _PAGE["limit"]}), _PLAN, False),
         ("task_resume_status", "Decide whether a task needs waiting, quota confirmation or reconciliation. "
          "Read-only; check_quota means obtain a fresh observation from the matching provider.",
          _input({"task_id": _STR}, ("task_id",)), _RESUME, False),
@@ -242,6 +256,8 @@ def _execute(store: Store, name: str, a: dict) -> Any:
         return build_brief(store)
     if name == "task_lease":
         return store.lease(a["task_id"])
+    if name == "task_resume_plan":
+        return store.resume_plan(**a)
     if name == "task_resume_status":
         return store.resume_status(a["task_id"])
     if name == "task_resume":
@@ -318,6 +334,7 @@ def _build_server(store: Store, *, write: bool):
         exact_integer_fields = {
             "task_list": ("offset", "limit"),
             "task_queue": ("offset", "limit"),
+            "task_resume_plan": ("limit",),
             "task_claim_next": ("ttl",),
             "task_resume": ("ttl",),
             "task_events": ("offset", "limit"),

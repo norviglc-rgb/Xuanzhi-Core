@@ -4,7 +4,7 @@
 
 ## 先跑一次
 
-用 0.7 版仓库或对应的发行源码包，在根目录运行：
+用 0.8 版仓库或对应的发行源码包，在根目录运行：
 
 ```sh
 python -m examples.continuation
@@ -29,7 +29,7 @@ python -m examples.continuation
 
 `not_started` 表示检查点之后的下一项动作确认尚未执行，**并非整个项目从没运行过**。已经发出但不知道成败的动作要记成 `unknown`，走核对而不是重试。以 `scope` 区分不同服务、账户及额度池。时间为整数 Unix 秒，和租约的毫秒时间戳不同。
 
-2. 执行器在新任务、定时器或重启恢复时调用 `xuanzhi --db work.sqlite resume-status ID` 或只读 MCP `task_resume_status`（传入 `task_id`）。若来不及保存定时器就重启，可从 `list` 或分页 `task_list` 中筛选 `waiting_resource` 和 `running` 后逐项复查。根据下表响应，不用不断唤醒模型。
+2. 执行器在新任务、定时器或重启恢复时调用 `xuanzhi --db work.sqlite resume-status ID` 或只读 MCP `task_resume_status`（传入 `task_id`）。若来不及保存定时器就重启，用 [`resume-plan` / `task_resume_plan`](recovery-plan.md) 分页找回待核对的任务和下次检查时间。根据下表响应，不用不断唤醒模型。
 
 | action | 执行器应做什么 |
 |---|---|

@@ -846,11 +846,12 @@ class Store:
                    (key, task_id, _digest(request), _json(result)))
         return result
 
-    def _resume_status(self, db: sqlite3.Connection, task_id: str) -> tuple[dict, int]:
+    def _resume_status(self, db: sqlite3.Connection, task_id: str, *, now: int | None = None) -> tuple[dict, int]:
         row = self._task(db, task_id)
         task = self._public(row)
         integrity, recent = self._replay(db, task, row["last_hash"], limit=1)
-        now = self._clock_ms()
+        if now is None:
+            now = self._clock_ms()
         result = dict(task_id=task_id, revision=task["revision"])
         state = task["state"]
         lease = self._lease_projection(db, task_id) if self._lease_schema_available() else None
@@ -892,6 +893,56 @@ class Store:
             return dict(result, action="wait", reason="before_reset"), now
         return dict(result, action="check_quota", reason="fresh_signal_required"), now
 
+    @staticmethod
+    def _denial(db: sqlite3.Connection, task_id: str, digest: str) -> int | None:
+        row = db.execute("SELECT * FROM quota_denials WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            return None
+        if row["wait_hash"] != digest or type(row["observed_at_s"]) is not int or row["observed_at_s"] <= 0:
+            raise DomainError("invalid quota denial for current wait")
+        return row["observed_at_s"]
+
+    def resume_plan(self, *, after: str | None = None, limit: int = 100) -> dict[str, Any]:
+        """Recover pending checks at startup without reserving or starting work.
+
+        A page shares one SQLite snapshot and timestamp. Unlike an offset into
+        a changing set, a cursor on the immutable ID survives earlier removals.
+        It is not a multi-page snapshot; newly parked work must emit its event.
+        """
+        _page_bounds(0, limit)
+        cursor = "" if after is None else _text(after, "after")
+        with self._transaction(write=False) as db:
+            self._lease_schema_available()  # Fail page-wide on foreign schemas.
+            now = self._clock_ms()
+            rows = db.execute("""SELECT task_id, revision FROM tasks WHERE task_id>?
+                                 AND state IN ('waiting_resource', 'running')
+                                 ORDER BY task_id LIMIT ?""", (cursor, limit + 1)).fetchall()
+            items = []
+            checks: dict[str, list[str]] = {}
+            deadlines = []
+            for row in rows[:limit]:
+                task_id = _text(row["task_id"], "task_id")
+                try:
+                    item, _ = self._resume_status(db, task_id, now=now)
+                    if item["action"] == "check_quota":
+                        if self._schema_version >= 3 and self._denial(db, task_id, item["wait_hash"]) is not None:
+                            # A later event may reopen this exact wait through resume().
+                            item.update(action="wait", reason="quota_unavailable")
+                        else:
+                            checks.setdefault(item["scope"], []).append(task_id)
+                    elif item["action"] == "in_use" or item["reason"] == "before_reset":
+                        # Neither an early timer nor a live lease permits a provider check.
+                        deadlines.append(max(item.get("lease_until_ms", 0), item.get("reset_at_s", 0) * 1000))
+                except DomainError:
+                    # Never forward a damaged task's scope or checkpoint.
+                    item = dict(task_id=task_id, revision=row["revision"], action="hold",
+                                reason="verification_failed")
+                items.append(item)
+            next_after = items[-1]["task_id"] if len(rows) > limit else None
+            return dict(workflow_version="1.1.0", checked_at_ms=now, items=items,
+                        quota_checks=[dict(scope=k, task_ids=v) for k, v in checks.items()],
+                        next_wake_ms=min(deadlines, default=None), next_after=next_after)
+
     def resume_status(self, task_id: str) -> dict[str, Any]:
         """Decide what the caller should check next; never implies authorization."""
         with self._transaction(write=False) as db:
@@ -931,12 +982,9 @@ class Store:
             if (observed < max(result["wait_at_s"], result["reset_at_s"])
                     or not 0 <= now // 1000 - observed <= 60):
                 return result if busy else dict(result, reason="observation_out_of_window")
-            denial = db.execute("SELECT * FROM quota_denials WHERE task_id=?", (task_id,)).fetchone()
-            if denial is not None:
-                if denial["wait_hash"] != digest or type(denial["observed_at_s"]) is not int or denial["observed_at_s"] <= 0:
-                    raise DomainError("invalid quota denial for current wait")
-                if observed <= denial["observed_at_s"]:
-                    return result if busy else dict(result, action="wait", reason="quota_unavailable")
+            denial = self._denial(db, task_id, digest)
+            if denial is not None and observed <= denial:
+                return result if busy else dict(result, action="wait", reason="quota_unavailable")
             if not signal["available"]:
                 # One high-water mark per live wait. A delayed positive signal
                 # cannot undo an already seen denial, even across a restart.
