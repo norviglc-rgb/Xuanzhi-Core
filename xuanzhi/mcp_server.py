@@ -105,11 +105,15 @@ _RESUME = _input({
 }, ("task_id", "revision", "action", "reason"))
 
 _PLAN = _input({
-    "workflow_version": {"type": "string", "const": "1.0.0"},
+    "workflow_version": {"type": "string", "const": "1.1.0"},
+    "quota_checks": {"type": "array", "maxItems": 500, "items": _input({
+        "scope": _STR, "task_ids": {"type": "array", "items": _STR, "minItems": 1, "maxItems": 500},
+    }, ("scope", "task_ids"))},
+    "next_wake_ms": {"anyOf": [_POS, {"type": "null"}]},
     "checked_at_ms": {"type": "integer", "minimum": 0},
     "items": {"type": "array", "items": _RESUME, "maxItems": 500},
     "next_after": {"anyOf": [_STR, {"type": "null"}]},
-}, ("workflow_version", "checked_at_ms", "items", "next_after"))
+}, ("workflow_version", "checked_at_ms", "items", "next_after", "quota_checks", "next_wake_ms"))
 
 _SIGNAL = _input({
     "scope": _STR, "wait_hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},

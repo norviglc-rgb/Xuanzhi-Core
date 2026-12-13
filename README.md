@@ -18,6 +18,10 @@ python -m xuanzhi --db demo.sqlite brief
 
 第一条演示如何走完评审：尝试无依据的通过会被拒绝，附上示例评审记录才写入完成状态。再跑一遍不会多记事件。第二条重新核验七个事件和当前快照。第三条用中文列出推进、等待、审核、阻塞和结束的任务。另外可在虚拟环境运行 `python -m pip install .`，同一个入口就叫 `xuanzhi`。构建需要 setuptools；从源码直接运行不需要安装步骤。
 
+## 重启后，忘了任务编号怎么办？
+
+对已有的任务账本运行 `xuanzhi --db work.sqlite resume-plan`，或者让 MCP 客户端调用 `task_resume_plan`。不用翻聊天记录，就能知道哪些任务可一起查额度、何时再检查、哪些要先核对外部结果。**只列计划，不会重跑。** [接入方法、翻页与可复现实验](docs/recovery-plan.md)。
+
 ## 额度卡住后，程序自己接手
 
 ```shell

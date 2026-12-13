@@ -82,6 +82,49 @@ class RecoveryPlanTest(unittest.TestCase):
         self.assertEqual(self.db.resume("task", "worker", ttl=60, key="go", signal=signal)["action"], "hold")
         self.assertEqual(self.db.lease("task")["state"], "unmanaged")
 
+    def test_group_due_checks_but_never_merge_task_authority(self):
+        self.seed("a")
+        self.seed("b", scope="other")
+        self.seed("c")
+        self.seed("d", reset_at_s=300)
+        self.seed("e", effect="unknown")
+        page = self.db.resume_plan()
+        self.assertEqual(page["workflow_version"], "1.1.0")
+        self.assertEqual(page["quota_checks"], [
+            {"scope": "test", "task_ids": ["a", "c"]},
+            {"scope": "other", "task_ids": ["b"]}])
+        self.assertEqual(page["next_wake_ms"], 300000)
+        wrong = dict(wait_hash=page["items"][0]["wait_hash"], scope="test",
+                     available=True, observed_at_s=self.now)
+        result = self.db.resume("c", "worker", ttl=30, key="wrong", signal=wrong)
+        self.assertEqual(result["reason"], "different_wait_or_scope")
+        self.assertEqual(self.db.resume_plan(), page)
+
+    def test_denied_wait_is_quiet_across_restart_until_new_observation(self):
+        self.seed("a")
+        item = self.db.resume_plan()["items"][0]
+        args = dict(wait_hash=item["wait_hash"], scope="test", observed_at_s=self.now, available=False)
+        self.db.resume("a", "owner", ttl=60, key="no", signal=args)
+        with Store(self.path, clock=lambda: 201, readonly=True) as ro:
+            plan = ro.resume_plan()
+            self.assertFalse(plan["quota_checks"])
+            self.assertIsNone(plan["next_wake_ms"])
+            self.assertEqual(plan["items"][0]["reason"], "quota_unavailable")
+        self.now += 1
+        args.update(observed_at_s=self.now, available=True)
+        self.assertEqual(self.db.resume("a", "owner", ttl=60, key="yes", signal=args)["action"], "resumed")
+
+    def test_next_wake_respects_both_lease_and_reset(self):
+        self.seed("a", reset_at_s=300)
+        self.seed("b", reset_at_s=250)
+        self.db.claim("a", "one", ttl=20, key="short")
+        self.db.claim("b", "two", ttl=80, key="long")
+        self.assertEqual(self.db.resume_plan()["next_wake_ms"], 280000)
+        self.now = 280
+        self.assertEqual(self.db.resume_plan()["next_wake_ms"], 300000)
+        self.now = 300
+        self.assertIsNone(self.db.resume_plan()["next_wake_ms"])
+
     def test_empty_invalid_cursor_and_limits(self):
         self.assertFalse(self.db.resume_plan()["items"])
         for args in (dict(limit=0), dict(limit=501), dict(limit=True), dict(limit=1.5),

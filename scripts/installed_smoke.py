@@ -79,6 +79,10 @@ async def smoke(cli_path, mcp_path, db):
             remote_plan = await invoke("task_resume_plan", {"limit": 5})
             assert plan["items"] == remote_plan["items"] == [status]
             assert plan["next_after"] is remote_plan["next_after"] is None
+            assert plan["workflow_version"] == remote_plan["workflow_version"] == "1.1.0"
+            assert plan["quota_checks"] == remote_plan["quota_checks"] == [
+                {"scope": "demo", "task_ids": ["install-check"]}]
+            assert plan["next_wake_ms"] is remote_plan["next_wake_ms"] is None
             signal = dict(wait_hash=status["wait_hash"], scope="demo",
                           observed_at_s=int(time.time()), available=True)
             args = dict(task_id="install-check", owner="worker", ttl=60, key="continue", signal=signal)

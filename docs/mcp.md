@@ -30,6 +30,7 @@ Windows 的命令通常是虚拟环境中的 `Scripts/xuanzhi-mcp.exe`。进程�
 
 | 工具 | 输入要点 | 返回 |
 |---|---|---|
+| task_resume_plan | 可选 after、limit | [重启恢复清单](recovery-plan.md)：按额度范围分组、下次检查时间与翻页游标，只读 |
 | task_resume_status | task_id | [接手前的下一步判断](continuation.md)，只读，不代查账户 |
 | task_resume | task_id、owner、ttl、key、signal | 核对新鲜额度观测并原子接手，仅写模式；仅 resumed 可继续执行 |
 | task_queue | stage，可选 offset、limit | [按阶段浏览可领任务](queues.md)，不占用 |
