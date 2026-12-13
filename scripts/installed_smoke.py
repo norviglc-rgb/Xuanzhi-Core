@@ -75,6 +75,10 @@ async def smoke(cli_path, mcp_path, db):
             status = json.loads(cli(cli_path, db, "resume-status", "install-check"))
             assert status["action"] == "check_quota"
             assert status == await invoke("task_resume_status", dict(task_id="install-check"))
+            plan = json.loads(cli(cli_path, db, "resume-plan", "--limit", "5"))
+            remote_plan = await invoke("task_resume_plan", {"limit": 5})
+            assert plan["items"] == remote_plan["items"] == [status]
+            assert plan["next_after"] is remote_plan["next_after"] is None
             signal = dict(wait_hash=status["wait_hash"], scope="demo",
                           observed_at_s=int(time.time()), available=True)
             args = dict(task_id="install-check", owner="worker", ttl=60, key="continue", signal=signal)

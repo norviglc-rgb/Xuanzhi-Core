@@ -846,11 +846,12 @@ class Store:
                    (key, task_id, _digest(request), _json(result)))
         return result
 
-    def _resume_status(self, db: sqlite3.Connection, task_id: str) -> tuple[dict, int]:
+    def _resume_status(self, db: sqlite3.Connection, task_id: str, *, now: int | None = None) -> tuple[dict, int]:
         row = self._task(db, task_id)
         task = self._public(row)
         integrity, recent = self._replay(db, task, row["last_hash"], limit=1)
-        now = self._clock_ms()
+        if now is None:
+            now = self._clock_ms()
         result = dict(task_id=task_id, revision=task["revision"])
         state = task["state"]
         lease = self._lease_projection(db, task_id) if self._lease_schema_available() else None
@@ -891,6 +892,35 @@ class Store:
         if now < reset * 1000:
             return dict(result, action="wait", reason="before_reset"), now
         return dict(result, action="check_quota", reason="fresh_signal_required"), now
+
+    def resume_plan(self, *, after: str | None = None, limit: int = 100) -> dict[str, Any]:
+        """Recover pending checks at startup without reserving or starting work.
+
+        A page shares one SQLite snapshot and timestamp. Unlike an offset into
+        a changing set, a cursor on the immutable ID survives earlier removals.
+        It is not a multi-page snapshot; newly parked work must emit its event.
+        """
+        _page_bounds(0, limit)
+        cursor = "" if after is None else _text(after, "after")
+        with self._transaction(write=False) as db:
+            self._lease_schema_available()  # Fail page-wide on foreign schemas.
+            now = self._clock_ms()
+            rows = db.execute("""SELECT task_id, revision FROM tasks WHERE task_id>?
+                                 AND state IN ('waiting_resource', 'running')
+                                 ORDER BY task_id LIMIT ?""", (cursor, limit + 1)).fetchall()
+            items = []
+            for row in rows[:limit]:
+                task_id = _text(row["task_id"], "task_id")
+                try:
+                    item, _ = self._resume_status(db, task_id, now=now)
+                except DomainError:
+                    # Never forward a damaged task's scope or checkpoint.
+                    item = dict(task_id=task_id, revision=row["revision"], action="hold",
+                                reason="verification_failed")
+                items.append(item)
+            next_after = items[-1]["task_id"] if len(rows) > limit else None
+            return dict(workflow_version="1.0.0", checked_at_ms=now, items=items,
+                        next_after=next_after)
 
     def resume_status(self, task_id: str) -> dict[str, Any]:
         """Decide what the caller should check next; never implies authorization."""

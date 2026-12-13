@@ -133,6 +133,10 @@ def _parser() -> JsonArgumentParser:
         if name in {"renew", "release"}:
             command.add_argument("--fence", required=True, type=_fence, help="current lease generation")
 
+    plan = commands.add_parser("resume-plan", help="recover a page of pending checks without starting anything")
+    plan.add_argument("--after", type=_nonblank)
+    plan.add_argument("--limit", type=_positive_int, default=100)
+
     resume = commands.add_parser("resume", help="atomically take an opted-in quota wait after a fresh observation")
     resume.add_argument("task_id", type=_nonblank)
     resume.add_argument("owner", type=_nonblank)
@@ -240,7 +244,7 @@ def _execute(args: argparse.Namespace) -> Any:
     if args.command == "recover-task":
         from .recovery import recover_task
         return recover_task(args.db, args.target, args.task_id, new_task_id=args.new_task_id, key=args.key)
-    readonly = args.command in {"get", "events", "list", "verify", "brief", "next", "handoff", "lease", "queue", "resume-status"}
+    readonly = args.command in {"get", "events", "list", "verify", "brief", "next", "handoff", "lease", "queue", "resume-status", "resume-plan"}
     with Store(args.db, readonly=readonly) as store:
         if args.command == "create":
             return store.create(args.task_id, args.title, key=args.key)
@@ -249,6 +253,8 @@ def _execute(args: argparse.Namespace) -> Any:
                 args.task_id, args.state, expected=args.expected,
                 key=args.key, actor=args.actor, evidence=args.evidence, fence=args.fence,
             )
+        if args.command == "resume-plan":
+            return store.resume_plan(after=args.after, limit=args.limit)
         if args.command == "resume-status":
             return store.resume_status(args.task_id)
         if args.command == "resume":
